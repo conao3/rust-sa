@@ -1,4 +1,12 @@
-# conao3-sa
+<p align="center"><img src="docs/assets/banner.png" alt="conao3-sa: Review git diffs and browse commit history on your own machine, with no upload" width="880"></p>
+
+<p align="center"><strong>Review git diffs and browse commit history on your own machine, with no upload</strong></p>
+
+<p align="center"><a href="https://github.com/conao3/rust-sa/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-sa/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://github.com/conao3/rust-sa/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-sa" alt="Latest tag"></a> <a href="https://github.com/conao3/rust-sa/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-sa?style=flat" alt="GitHub stars"></a></p>
+
+<p align="center"><a href="#install--run">Install &amp; run</a> | <a href="#development">Development</a> | <a href="#license">License</a></p>
+
+<h1>conao3-sa</h1>
 
 Local git diff & repo reviewer. Browse a working tree, walk the commit
 graph, and review diffs (file-tree, viewed state, inline comments,
