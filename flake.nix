@@ -102,7 +102,7 @@
               inherit pnpm;
               postPatch = "cd ${finalAttrs.pnpmRoot}";
               fetcherVersion = 4;
-              hash = "sha256-zZ76n1k5AdEAh4LfKIog4WT5lUBNkoUYNeW3fyVAFks=";
+              hash = "sha256-Jondr/25twIGLuxdfyfyPWnreUNjzxRxGZ4+16RK/xs=";
             };
 
             nativeBuildInputs =
