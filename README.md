@@ -14,6 +14,8 @@ vim-flavoured keybindings) — all from your own machine, no upload.
 
 Crate name: `conao3-sa`. Executable: `sa`.
 
+The name `sa` comes from the Japanese word 差 (*sa*, difference), reflecting its focus on viewing diffs.
+
 ## Status
 
 Early development. The codebase is intentionally small and the API
