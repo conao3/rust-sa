@@ -34,13 +34,12 @@
           nodejs = pkgs.nodejs_latest;
           pnpm = pkgs.pnpm.override { nodejs-slim = nodejs; };
 
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-            extensions = [
+          rustToolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override (old: {
+            extensions = old.extensions ++ [
               "rust-src"
               "rust-analyzer"
-              "clippy"
             ];
-          };
+          });
 
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
