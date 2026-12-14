@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useHotkeys } from '@tanstack/react-hotkeys'
+import { useHotkeys, type UseHotkeyDefinition } from '@tanstack/react-hotkeys'
 import { useLocation, useRouter } from '@tanstack/react-router'
 import { isTauri } from '#/lib/apollo'
 
@@ -18,11 +18,11 @@ export function UrlBar() {
 
   // Browser-style window shortcuts. Only register them inside the tauri
   // webview so we don't preventDefault on a real browser's Cmd+L / Cmd+N.
-  const hotkeys = useMemo(() => {
+  const hotkeys = useMemo((): UseHotkeyDefinition[] => {
     if (!tauri) return []
     return [
       {
-        hotkey: { key: 'l', mod: true },
+        hotkey: { key: 'L', mod: true },
         callback: () => {
           const el = inputRef.current
           if (!el) return
@@ -31,7 +31,7 @@ export function UrlBar() {
         },
       },
       {
-        hotkey: { key: 'n', mod: true },
+        hotkey: { key: 'N', mod: true },
         callback: () => {
           void (async () => {
             const { invoke } = await import('@tauri-apps/api/core')
