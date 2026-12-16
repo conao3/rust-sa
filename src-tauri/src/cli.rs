@@ -120,6 +120,9 @@ pub struct OpenReviewArgs {
     /// Unified diff to review (file:///dev/stdin reads it from stdin)
     #[arg(long, value_name = "STRING", value_parser = parse_bytes)]
     pub patch: Option<Bytes>,
+    /// Ignore whitespace differences when reviewing a Git revision or range
+    #[arg(long, requires = "spec", conflicts_with = "patch")]
+    pub ignore_whitespace: bool,
     /// Localhost port to bind (default: PORT, otherwise a dynamic port)
     #[arg(long, value_name = "INTEGER", value_parser = parse_port)]
     pub port: Option<u16>,
@@ -507,5 +510,42 @@ mod tests {
             render(OutputFormat::Table, &value),
             "+----+---+\n| A  | x |\n| Bb | 1 |\n+----+---+\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod open_review_tests {
+    use super::*;
+
+    #[test]
+    fn ignore_whitespace_only_applies_to_git_reviews() {
+        let spec = [
+            "sa",
+            "diff",
+            "open-review",
+            "--spec",
+            "working",
+            "--ignore-whitespace",
+        ];
+        let Parsed::Run(Cli {
+            command: Command::Diff(DiffCommand::OpenReview(args)),
+            ..
+        }) = parse(spec.into_iter().map(OsString::from).collect())
+        else {
+            panic!("expected a Git review");
+        };
+        assert!(args.ignore_whitespace);
+        let patch = [
+            "sa",
+            "diff",
+            "open-review",
+            "--patch",
+            "patch contents",
+            "--ignore-whitespace",
+        ];
+        assert!(matches!(
+            parse(patch.into_iter().map(OsString::from).collect()),
+            Parsed::Exit(EXIT_PARAM)
+        ));
     }
 }

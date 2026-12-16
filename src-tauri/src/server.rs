@@ -1,20 +1,20 @@
 use async_graphql::{EmptySubscription, InputObject, Object, Schema, SimpleObject};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
 use axum::{
-    Extension, Router,
     body::Body,
     extract::Query as AxumQuery,
-    http::{StatusCode, Uri, header},
+    http::{header, StatusCode, Uri},
     response::{
-        IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
     },
     routing::{get, post},
+    Extension, Router,
 };
 use futures::stream::Stream;
-use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use notify::{Event as FsEvent, EventKind, RecursiveMode, Watcher, event::CreateKind};
+use ignore::Match;
+use notify::{event::CreateKind, Event as FsEvent, EventKind, RecursiveMode, Watcher};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use std::{
@@ -24,8 +24,8 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -34,7 +34,7 @@ use tokio::{
     net::TcpListener,
     sync::broadcast,
 };
-use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use tower_http::{
     compression::CompressionLayer,
     cors::{Any, CorsLayer},
@@ -73,6 +73,7 @@ struct PatchEntry {
     status: String,
     additions: i32,
     deletions: i32,
+    bytes: std::ops::Range<usize>,
 }
 
 #[derive(SimpleObject)]
@@ -393,35 +394,22 @@ impl Query {
             return files_from_patch(&id).map_err(async_graphql::Error::new);
         }
         let repo = repo.ok_or_else(|| async_graphql::Error::new("repo is required"))?;
-        let plan = diff_plan_for_rev(&rev, w.unwrap_or(false));
-        let subcmd = plan.subcmd;
-        let extra = plan.args;
-
-        let mut numstat_args: Vec<String> = vec![
-            "-c".into(),
-            "core.quotePath=false".into(),
-            subcmd.into(),
-            "--no-color".into(),
-            "--numstat".into(),
-        ];
-        numstat_args.extend(extra.clone());
-        let mut status_args: Vec<String> = vec![
-            "-c".into(),
-            "core.quotePath=false".into(),
-            subcmd.into(),
-            "--no-color".into(),
-            "--name-status".into(),
-        ];
-        status_args.extend(extra.clone());
-        let mut diff_args: Vec<String> = vec![
-            "-c".into(),
-            "core.quotePath=false".into(),
-            subcmd.into(),
-            "--no-color".into(),
-        ];
-        diff_args.extend(extra);
-
-        let cwd = PathBuf::from(&repo);
+        let cwd =
+            repository_path(&repo).map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
+        validate_revision(&rev).map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
+        if rev == "HEAD"
+            && !has_head(&cwd)
+                .await
+                .map_err(|e| async_graphql::Error::new(backend_error_text(e)))?
+        {
+            return Ok(Vec::new());
+        }
+        let plan = diff_plan_for_rev(&cwd, &rev, w.unwrap_or(false))
+            .await
+            .map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
+        let numstat_args = plan.git_args(&["--numstat", "-z"], None);
+        let status_args = plan.git_args(&["--name-status", "-z"], None);
+        let diff_args = plan.git_args(&["--patch"], None);
         let (numstat, name_status, visible) = tokio::join!(
             tokio::process::Command::new("git")
                 .current_dir(&cwd)
@@ -459,63 +447,33 @@ impl Query {
 
         let mut entries: std::collections::BTreeMap<String, FileEntry> =
             std::collections::BTreeMap::new();
-        for line in String::from_utf8_lossy(&numstat.stdout).lines() {
-            let mut parts = line.splitn(3, '\t');
-            let add = parts.next().unwrap_or("0").parse::<i32>().unwrap_or(0);
-            let del = parts.next().unwrap_or("0").parse::<i32>().unwrap_or(0);
-            let raw = match parts.next() {
-                Some(p) => p,
-                None => continue,
-            };
-            let path = normalize_renamed_path(raw);
+        for (path, additions, deletions) in parse_numstat(&numstat.stdout) {
             let (vis_u, vis_s) = visible
-                .get(&path)
+                .get(path)
                 .map(|v| (v.unified, v.split))
                 .unwrap_or((0, 0));
-            entries
-                .entry(path.clone())
-                .and_modify(|e| {
-                    e.additions += add;
-                    e.deletions += del;
-                    if e.visible_lines == 0 {
-                        e.visible_lines = vis_u;
-                    }
-                    if e.visible_lines_split == 0 {
-                        e.visible_lines_split = vis_s;
-                    }
-                })
-                .or_insert(FileEntry {
-                    path,
+            entries.insert(
+                path.into(),
+                FileEntry {
+                    path: path.into(),
                     status: "modified".into(),
-                    additions: add,
-                    deletions: del,
+                    additions,
+                    deletions,
                     visible_lines: vis_u,
                     visible_lines_split: vis_s,
-                });
+                },
+            );
         }
-        for line in String::from_utf8_lossy(&name_status.stdout).lines() {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 2 {
-                continue;
-            }
-            let code = cols[0];
-            let path = cols.last().unwrap().to_string();
-            let status = match code.chars().next().unwrap_or(' ') {
-                'A' => "added",
-                'D' => "deleted",
-                'R' => "renamed",
-                'C' => "copied",
-                _ => "modified",
-            };
+        for (path, status) in parse_name_status(&name_status.stdout) {
             let (vis_u, vis_s) = visible
-                .get(&path)
+                .get(path)
                 .map(|v| (v.unified, v.split))
                 .unwrap_or((0, 0));
             entries
-                .entry(path.clone())
-                .and_modify(|e| e.status = status.into())
-                .or_insert(FileEntry {
-                    path,
+                .entry(path.into())
+                .and_modify(|entry| entry.status = status.into())
+                .or_insert_with(|| FileEntry {
+                    path: path.into(),
                     status: status.into(),
                     additions: 0,
                     deletions: 0,
@@ -549,16 +507,27 @@ impl Query {
         skip: Option<i32>,
         repo: String,
     ) -> async_graphql::Result<Vec<Commit>> {
-        let limit = limit.unwrap_or(50).max(1);
+        let limit = limit.unwrap_or(50).clamp(1, 1000);
         let skip = skip.unwrap_or(0).max(0);
+        let cwd =
+            repository_path(&repo).map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
+        if !has_head(&cwd)
+            .await
+            .map_err(|e| async_graphql::Error::new(backend_error_text(e)))?
+        {
+            return Ok(Vec::new());
+        }
         let output = tokio::process::Command::new("git")
-            .current_dir(PathBuf::from(&repo))
+            .current_dir(cwd)
             .args([
                 "log",
                 &format!("-n{limit}"),
                 &format!("--skip={skip}"),
                 "--decorate=short",
-                "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%D%x1f%P",
+                "--no-patch",
+                "--no-show-signature",
+                "-z",
+                "--pretty=tformat:%H%x00%h%x00%s%x00%an%x00%ar%x00%D%x00%P",
             ])
             .output()
             .await
@@ -567,27 +536,20 @@ impl Query {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(async_graphql::Error::new(format!("git log: {stderr}")));
         }
-        let s = String::from_utf8_lossy(&output.stdout);
-        let commits = s
-            .lines()
-            .filter_map(|line| {
-                let parts: Vec<&str> = line.split('\x1f').collect();
-                if parts.len() < 7 {
-                    return None;
-                }
-                let parents = parts[6]
-                    .split_whitespace()
-                    .map(String::from)
-                    .collect::<Vec<_>>();
-                Some(Commit {
-                    sha: parts[0].to_string(),
-                    short: parts[1].to_string(),
-                    message: parts[2].to_string(),
-                    author: parts[3].to_string(),
-                    when: parts[4].to_string(),
-                    refs: parts[5].to_string(),
-                    parents,
-                })
+        let text = String::from_utf8_lossy(&output.stdout);
+        let fields: Vec<_> = text.split_terminator('\0').collect();
+        let commits = fields
+            .as_chunks::<7>()
+            .0
+            .iter()
+            .map(|parts| Commit {
+                sha: parts[0].into(),
+                short: parts[1].into(),
+                message: parts[2].into(),
+                author: parts[3].into(),
+                when: parts[4].into(),
+                refs: parts[5].into(),
+                parents: parts[6].split_whitespace().map(String::from).collect(),
             })
             .collect();
         Ok(commits)
@@ -603,9 +565,27 @@ impl Query {
 
     async fn tree(&self, repo: String, rev: Option<String>) -> async_graphql::Result<Vec<String>> {
         let rev = rev.unwrap_or_else(|| "HEAD".to_string());
+        let cwd =
+            repository_path(&repo).map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
+        validate_revision(&rev).map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
+        if rev == "HEAD"
+            && !has_head(&cwd)
+                .await
+                .map_err(|e| async_graphql::Error::new(backend_error_text(e)))?
+        {
+            return Ok(Vec::new());
+        }
         let output = tokio::process::Command::new("git")
-            .current_dir(PathBuf::from(&repo))
-            .args(["ls-tree", "-r", "--name-only", "-z", &rev])
+            .current_dir(cwd)
+            .args([
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                "--end-of-options",
+                &rev,
+                "--",
+            ])
             .output()
             .await
             .map_err(|e| async_graphql::Error::new(format!("git ls-tree: {e}")))?;
@@ -619,7 +599,7 @@ impl Query {
             .stdout
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
             .collect())
     }
 
@@ -641,7 +621,9 @@ async fn run_for_each_ref(repo: &str, patterns: &[&str]) -> async_graphql::Resul
     ];
     args.extend(patterns);
     let output = tokio::process::Command::new("git")
-        .current_dir(PathBuf::from(repo))
+        .current_dir(
+            repository_path(repo).map_err(|e| async_graphql::Error::new(backend_error_text(e)))?,
+        )
         .args(&args)
         .output()
         .await
@@ -799,7 +781,7 @@ pub fn build_schema() -> AppSchema {
 }
 
 async fn resolve_repo(repo: &str) -> Result<String, String> {
-    let path = PathBuf::from(repo);
+    let path = repository_path(repo).map_err(backend_error_text)?;
     if !path.exists() {
         return Err(format!("path does not exist: {}", path.display()));
     }
@@ -818,7 +800,8 @@ async fn resolve_repo(repo: &str) -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    String::from_utf8(root.to_vec()).map_err(|_| "repository path is not valid UTF-8".into())
 }
 
 fn cached_repo_candidates(limit: usize) -> Vec<RepoCandidate> {
@@ -932,12 +915,88 @@ struct DiffPlan {
     include_untracked: bool,
 }
 
-fn diff_plan_for_rev(rev: &str, ignore_ws: bool) -> DiffPlan {
-    let mut plan = base_diff_plan(rev);
-    if ignore_ws {
-        plan.args.insert(0, "-w".to_string());
+impl DiffPlan {
+    fn git_args(&self, format: &[&str], path: Option<&str>) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "--literal-pathspecs",
+            "-c",
+            "core.quotePath=false",
+            self.subcmd,
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--submodule=short",
+            "--find-renames",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        args.extend(format.iter().map(|s| (*s).to_owned()));
+        args.extend(self.args.iter().cloned());
+        args.push("--".into());
+        args.extend(path.map(str::to_owned));
+        args
     }
-    plan
+}
+
+async fn has_head(repo: &Path) -> Result<bool, BackendError> {
+    let output = tokio::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .await
+        .map_err(|e| BackendError::Internal(format!("git rev-parse failed: {e}")))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(BackendError::BadRequest(format!(
+            "git rev-parse: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))),
+    }
+}
+
+async fn diff_plan_for_rev(
+    repo: &Path,
+    rev: &str,
+    ignore_ws: bool,
+) -> Result<DiffPlan, BackendError> {
+    let mut plan = base_diff_plan(rev);
+    if (is_working(rev) || is_staging(rev)) && !has_head(repo).await? {
+        plan.args.pop(); // The implicit HEAD has not been created yet.
+        if is_working(rev) {
+            // Git recognizes its empty tree without a write. Derive the ID for
+            // the repository's hash format rather than hardcoding a SHA-1.
+            let output = tokio::process::Command::new("git")
+                .current_dir(repo)
+                .args(["hash-object", "-t", "tree", "--stdin"])
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .map_err(|e| BackendError::Internal(format!("git hash-object failed: {e}")))?;
+            if !output.status.success() {
+                return Err(BackendError::Internal(format!(
+                    "git hash-object: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            plan.args
+                .push(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        }
+    }
+    if ignore_ws {
+        plan.args.insert(0, "-w".into());
+    }
+    // Keep Git options and revisions separate even for HTTP and IPC callers.
+    let revision_index = plan
+        .args
+        .iter()
+        .position(|arg| !arg.starts_with('-'))
+        .unwrap_or(plan.args.len());
+    plan.args.insert(revision_index, "--end-of-options".into());
+    Ok(plan)
 }
 
 fn base_diff_extras(rev: &str) -> (&'static str, Vec<String>) {
@@ -1058,7 +1117,11 @@ impl VisibleLineCounter {
             self.flush_group();
             self.hunks += 1;
             self.in_hunk = true;
-        } else if self.in_hunk {
+        } else if !self.in_hunk {
+            if let Some(path) = patch_metadata_path(line) {
+                self.current_path = path;
+            }
+        } else {
             match line.as_bytes().first().copied() {
                 Some(b'+') => {
                     self.unified_body += 1;
@@ -1145,14 +1208,18 @@ async fn count_visible_lines_from_git(
         .stdout
         .take()
         .ok_or_else(|| BackendError::Internal("git diff stdout unavailable".into()))?;
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
     let mut counter = VisibleLineCounter::new();
-    while let Some(line) = lines
-        .next_line()
+    while reader
+        .read_until(b'\n', &mut line)
         .await
         .map_err(|e| BackendError::Internal(format!("read git diff: {e}")))?
+        != 0
     {
-        counter.ingest(&line);
+        let text = String::from_utf8_lossy(&line);
+        counter.ingest(text.trim_end_matches('\n'));
+        line.clear();
     }
     let status = child
         .wait()
@@ -1167,14 +1234,12 @@ async fn count_visible_lines_from_git(
 }
 
 async fn hash_diff(repo: &Path, rev: &str, ignore_ws: bool) -> Result<String, BackendError> {
-    let plan = diff_plan_for_rev(rev, ignore_ws);
-    let mut args: Vec<String> = vec![
-        "-c".into(),
-        "core.quotePath=false".into(),
-        plan.subcmd.into(),
-        "--no-color".into(),
-    ];
-    args.extend(plan.args);
+    validate_revision(rev)?;
+    if rev == "HEAD" && !has_head(repo).await? {
+        return Ok(FnvHasher::new().finish_hex());
+    }
+    let plan = diff_plan_for_rev(repo, rev, ignore_ws).await?;
+    let args = plan.git_args(&["--patch"], None);
     let mut child = tokio::process::Command::new("git")
         .current_dir(repo)
         .args(&args)
@@ -1228,36 +1293,194 @@ fn merge_visible_lines(
     }
 }
 
-/// Extract the new-side path from a `diff --git a/<old> b/<new>` line, using
-/// the last occurrence of ` b/` so paths containing spaces still parse. Git
-/// quotes paths with truly unprintable bytes; with `core.quotePath=false` that
-/// only affects names with literal quotes/tabs/newlines, which we leave alone.
-fn parse_diff_git_new_path(rest: &str) -> Option<String> {
-    let trimmed = rest.trim_end();
-    let idx = trimmed.rfind(" b/")?;
-    let raw = &trimmed[idx + 3..];
-    let stripped = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
-    Some(stripped.to_string())
-}
-
-fn normalize_renamed_path(raw: &str) -> String {
-    if let (Some(open), Some(close)) = (raw.find('{'), raw.rfind('}')) {
-        if open < close {
-            if let Some(arrow) = raw[open..close].find(" => ") {
-                let prefix = &raw[..open];
-                let new_inner = raw[open + arrow + 4..close].trim();
-                let suffix = &raw[close + 1..];
-                return format!("{prefix}{new_inner}{suffix}");
-            }
+fn parse_numstat(bytes: &[u8]) -> Vec<(&str, i32, i32)> {
+    let mut records = bytes.split(|&b| b == 0);
+    let mut entries = Vec::new();
+    while let Some(record) = records.next() {
+        let mut columns = record.splitn(3, |&b| b == b'\t');
+        let (Some(add), Some(del), Some(mut path)) =
+            (columns.next(), columns.next(), columns.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            // Renames and copies encode their old and new paths as separate
+            // records after the two counts and the empty third column.
+            let (Some(_old), Some(new)) = (records.next(), records.next()) else {
+                break;
+            };
+            path = new;
+        }
+        if let Ok(path) = std::str::from_utf8(path) {
+            let count = |b| {
+                std::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            };
+            entries.push((path, count(add), count(del)));
         }
     }
-    if let Some(arrow) = raw.find(" => ") {
-        return raw[arrow + 4..].to_string();
+    entries
+}
+
+fn parse_name_status(bytes: &[u8]) -> Vec<(&str, &'static str)> {
+    let mut records = bytes.split(|&b| b == 0);
+    let mut entries = Vec::new();
+    while let Some(code) = records.next().and_then(|s| s.first()) {
+        let status = match code {
+            b'A' => "added",
+            b'D' => "deleted",
+            b'R' => "renamed",
+            b'C' => "copied",
+            _ => "modified",
+        };
+        let Some(mut path) = records.next() else {
+            break;
+        };
+        if matches!(code, b'R' | b'C') {
+            let Some(new) = records.next() else { break };
+            path = new;
+        }
+        if let Ok(path) = std::str::from_utf8(path) {
+            entries.push((path, status));
+        }
     }
-    raw.to_string()
+    entries
+}
+
+/// Decode Git's C-quoted path headers without changing literal spaces/tabs.
+fn parse_git_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('"') {
+        return Some(raw.to_owned());
+    }
+    let mut bytes = raw.strip_prefix('"')?.strip_suffix('"')?.bytes();
+    let mut out = Vec::new();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let b = match bytes.next()? {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'"' => b'"',
+            b'\\' => b'\\',
+            first @ b'0'..=b'3' => {
+                let second = bytes.next()?;
+                let third = bytes.next()?;
+                if !(b'0'..=b'7').contains(&second) || !(b'0'..=b'7').contains(&third) {
+                    return None;
+                }
+                (first - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+            }
+            _ => return None,
+        };
+        out.push(b);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_diff_git_new_path(rest: &str) -> Option<String> {
+    let rhs = if let Some(quoted) = rest.strip_prefix('"') {
+        let mut escaped = false;
+        let end = quoted.char_indices().find_map(|(i, c)| {
+            if escaped {
+                escaped = false;
+                None
+            } else if c == '\\' {
+                escaped = true;
+                None
+            } else {
+                (c == '"').then_some(i)
+            }
+        })?;
+        quoted.get(end + 1..)?.strip_prefix(' ')?
+    } else if let Some((_, rhs)) = rest.rsplit_once(" \"b/") {
+        return parse_git_path(&format!("\"b/{rhs}"))?
+            .strip_prefix("b/")
+            .map(str::to_owned);
+    } else {
+        // Prefer the unambiguous split for a same-name file even when its path
+        // contains a literal " b/". Renames have separate metadata below.
+        let lhs = rest.strip_prefix("a/")?;
+        if let Some((i, _)) = lhs
+            .match_indices(" b/")
+            .find(|(i, _)| lhs[..*i] == lhs[*i + 3..])
+        {
+            return Some(lhs[i + 3..].to_owned());
+        }
+        return lhs.rsplit_once(" b/").map(|(_, path)| path.to_owned());
+    };
+    parse_git_path(rhs)?.strip_prefix("b/").map(str::to_owned)
+}
+
+fn patch_metadata_path(line: &str) -> Option<Option<String>> {
+    if let Some(path) = line
+        .strip_prefix("rename to ")
+        .or_else(|| line.strip_prefix("copy to "))
+    {
+        return Some(parse_git_path(path));
+    }
+    for (marker, prefix) in [("--- ", "a/"), ("+++ ", "b/")] {
+        if let Some(raw) = line.strip_prefix(marker) {
+            if raw == "/dev/null" {
+                return None;
+            }
+            return Some(
+                parse_git_path(raw.trim_end_matches('\t'))
+                    .and_then(|path| path.strip_prefix(prefix).map(str::to_owned)),
+            );
+        }
+    }
+    None
+}
+
+fn repository_path(repo: &str) -> Result<PathBuf, BackendError> {
+    let path = PathBuf::from(repo);
+    if !path.is_absolute() {
+        return Err(BackendError::BadRequest(
+            "repo must be an absolute path".into(),
+        ));
+    }
+    Ok(path)
+}
+
+fn validate_revision(rev: &str) -> Result<(), BackendError> {
+    let invalid = |part: &str| part.starts_with('-') || part.contains('\0');
+    let has_invalid_endpoint =
+        if let Some((base, head)) = rev.split_once("...").or_else(|| rev.split_once("..")) {
+            invalid(base) || invalid(head)
+        } else {
+            invalid(rev)
+        };
+    if rev.is_empty() || has_invalid_endpoint {
+        return Err(BackendError::BadRequest("invalid revision or range".into()));
+    }
+    Ok(())
+}
+
+fn validate_file_path(path: &str) -> Result<(), BackendError> {
+    use std::path::Component;
+    if path.is_empty()
+        || path.contains('\0')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || Path::new(path)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(BackendError::BadRequest(
+            "path must be a repository-relative file path".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub enum BackendError {
@@ -1284,7 +1507,13 @@ async fn untracked_files(
     repo: &Path,
     path: Option<&str>,
 ) -> Result<Vec<UntrackedFile>, BackendError> {
-    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ];
     if let Some(p) = path {
         args.push("--");
         args.push(p);
@@ -1303,62 +1532,110 @@ async fn untracked_files(
     }
     let mut files = Vec::new();
     for raw in output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let path = String::from_utf8_lossy(raw).into_owned();
-        let full_path = repo.join(&path);
-        let bytes = tokio::fs::read(&full_path)
-            .await
-            .map_err(|e| BackendError::Internal(format!("read {}: {e}", full_path.display())))?;
-        let mode = file_mode(&full_path).await?;
-        let additions = if bytes.is_empty() || bytes.contains(&0) {
+        let Ok(path) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let full_path = repo.join(path);
+        let meta = match tokio::fs::symlink_metadata(&full_path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(BackendError::Internal(format!(
+                    "metadata {}: {e}",
+                    full_path.display()
+                )))
+            }
+        };
+        let (bytes, mode) = if meta.is_symlink() {
+            // Review the link target text, like Git, not the linked file.
+            let target = tokio::fs::read_link(&full_path).await.map_err(|e| {
+                BackendError::Internal(format!("read link {}: {e}", full_path.display()))
+            })?;
+            (target.as_os_str().as_encoded_bytes().to_vec(), "120000")
+        } else if meta.is_file() {
+            let bytes = tokio::fs::read(&full_path).await.map_err(|e| {
+                BackendError::Internal(format!("read {}: {e}", full_path.display()))
+            })?;
+            (bytes, regular_file_mode(&meta))
+        } else {
+            // Git can list an embedded checkout as one untracked directory.
+            continue;
+        };
+        let additions = if bytes.contains(&0) {
             0
         } else {
-            String::from_utf8_lossy(&bytes).lines().count() as i32
+            bytes
+                .split_inclusive(|&b| b == b'\n')
+                .count()
+                .try_into()
+                .unwrap_or(i32::MAX)
         };
         files.push(UntrackedFile {
-            path: path.clone(),
+            path: path.into(),
             additions,
-            diff: render_untracked_diff(&path, &bytes, mode),
+            diff: render_untracked_diff(path, &bytes, mode),
         });
     }
     Ok(files)
 }
 
-async fn file_mode(path: &Path) -> Result<&'static str, BackendError> {
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| BackendError::Internal(format!("metadata {}: {e}", path.display())))?;
+fn regular_file_mode(_meta: &std::fs::Metadata) -> &'static str {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 != 0 {
-            return Ok("100755");
+        if _meta.permissions().mode() & 0o111 != 0 {
+            return "100755";
         }
     }
-    Ok("100644")
+    "100644"
+}
+
+fn quote_git_path(prefix: &str, path: &str) -> String {
+    let mut quoted = String::new();
+    for c in path.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\t' => quoted.push_str("\\t"),
+            '\r' => quoted.push_str("\\r"),
+            '\n' => quoted.push_str("\\n"),
+            c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", c as u8)),
+            c => quoted.push(c),
+        }
+    }
+    if quoted == path {
+        format!("{prefix}{path}")
+    } else {
+        format!("\"{prefix}{quoted}\"")
+    }
 }
 
 fn render_untracked_diff(path: &str, bytes: &[u8], mode: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(format!("diff --git a/{path} b/{path}\n").as_bytes());
+    let old_label = quote_git_path("a/", path);
+    let new_label = quote_git_path("b/", path);
+    out.extend_from_slice(format!("diff --git {old_label} {new_label}\n").as_bytes());
     out.extend_from_slice(format!("new file mode {mode}\n").as_bytes());
     out.extend_from_slice(b"index 0000000..0000000\n");
     if bytes.is_empty() {
         return out;
     }
     if bytes.contains(&0) {
-        out.extend_from_slice(format!("Binary files /dev/null and b/{path} differ\n").as_bytes());
+        out.extend_from_slice(
+            format!("Binary files /dev/null and {new_label} differ\n").as_bytes(),
+        );
         return out;
     }
-    let additions = String::from_utf8_lossy(bytes).lines().count();
+    let additions = bytes.split_inclusive(|&b| b == b'\n').count();
     out.extend_from_slice(b"--- /dev/null\n");
-    out.extend_from_slice(format!("+++ b/{path}\n").as_bytes());
+    out.extend_from_slice(format!("+++ {new_label}\n").as_bytes());
     out.extend_from_slice(format!("@@ -0,0 +1,{additions} @@\n").as_bytes());
-    for line in String::from_utf8_lossy(bytes).split_inclusive('\n') {
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
         out.push(b'+');
-        out.extend_from_slice(line.trim_end_matches('\n').as_bytes());
-        out.push(b'\n');
+        out.extend_from_slice(line);
     }
     if !bytes.ends_with(b"\n") {
+        out.push(b'\n');
         out.extend_from_slice(b"\\ No newline at end of file\n");
     }
     out
@@ -1370,19 +1647,16 @@ pub async fn diff_text(
     path: Option<&str>,
     ignore_ws: bool,
 ) -> Result<Vec<u8>, BackendError> {
-    let plan = diff_plan_for_rev(rev, ignore_ws);
-    let mut args: Vec<String> = vec![
-        "-c".into(),
-        "core.quotePath=false".into(),
-        plan.subcmd.into(),
-        "--no-color".into(),
-    ];
-    args.extend(plan.args);
-    if let Some(p) = path {
-        args.push("--".into());
-        args.push(p.to_string());
+    let repo = repository_path(repo)?;
+    validate_revision(rev)?;
+    if let Some(path) = path {
+        validate_file_path(path)?;
     }
-    let repo = PathBuf::from(repo);
+    if rev == "HEAD" && !has_head(&repo).await? {
+        return Ok(Vec::new());
+    }
+    let plan = diff_plan_for_rev(&repo, rev, ignore_ws).await?;
+    let args = plan.git_args(&["--patch"], path);
     let output = tokio::process::Command::new("git")
         .current_dir(&repo)
         .args(&args)
@@ -1414,7 +1688,7 @@ async fn resolve_blob_rev(rev: &str, repo: &str) -> Result<String, BackendError>
     let head = if head.is_empty() { "HEAD" } else { head };
     let output = tokio::process::Command::new("git")
         .current_dir(PathBuf::from(repo))
-        .args(["merge-base", base, head])
+        .args(["merge-base", "--end-of-options", base, head])
         .output()
         .await
         .map_err(|e| BackendError::Internal(format!("git failed: {e}")))?;
@@ -1428,11 +1702,14 @@ async fn resolve_blob_rev(rev: &str, repo: &str) -> Result<String, BackendError>
 }
 
 pub async fn blob_text(rev: &str, repo: &str, path: &str) -> Result<Vec<u8>, BackendError> {
+    repository_path(repo)?;
+    validate_revision(rev)?;
+    validate_file_path(path)?;
     let rev = resolve_blob_rev(rev, repo).await?;
     let target = format!("{rev}:{path}");
     let output = tokio::process::Command::new("git")
         .current_dir(PathBuf::from(repo))
-        .args(["show", &target])
+        .args(["show", "--no-textconv", "--end-of-options", &target, "--"])
         .output()
         .await
         .map_err(|e| BackendError::Internal(format!("git failed: {e}")))?;
@@ -1454,8 +1731,8 @@ pub async fn blob_text(rev: &str, repo: &str, path: &str) -> Result<Vec<u8>, Bac
     Ok(output.stdout)
 }
 
-pub fn watcher_for(repo: PathBuf) -> broadcast::Sender<String> {
-    ensure_watcher(repo)
+pub async fn watcher_for(repo: &str) -> Result<broadcast::Sender<String>, String> {
+    Ok(ensure_watcher(PathBuf::from(resolve_repo(repo).await?)))
 }
 
 pub fn register_stdin_patch(patch: Vec<u8>) -> String {
@@ -1482,7 +1759,7 @@ fn files_from_patch(id: &str) -> Result<Vec<FileEntry>, String> {
     let patch = get_stdin_patch(id).map_err(backend_error_text)?;
     let text = String::from_utf8_lossy(&patch);
     let visible = count_visible_lines_per_file(&text);
-    let entries = patch_entries(&text);
+    let entries = patch_entries(&patch);
     Ok(entries
         .into_iter()
         .map(|entry| {
@@ -1502,53 +1779,56 @@ fn files_from_patch(id: &str) -> Result<Vec<FileEntry>, String> {
         .collect())
 }
 
-fn patch_entries(diff: &str) -> Vec<PatchEntry> {
+fn patch_entries(diff: &[u8]) -> Vec<PatchEntry> {
     let mut entries = Vec::new();
     let mut current: Option<PatchEntry> = None;
     let mut in_hunk = false;
-    for line in diff.lines() {
+    let mut offset = 0;
+    for bytes in diff.split_inclusive(|&b| b == b'\n') {
+        let line = String::from_utf8_lossy(bytes);
+        let line = line.trim_end_matches(['\n', '\r']);
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
+            if let Some(mut entry) = current.take() {
+                entry.bytes.end = offset;
+                if !entry.path.is_empty() {
+                    entries.push(entry);
+                }
             }
-            current = parse_diff_git_new_path(rest).map(|path| PatchEntry {
-                path,
+            current = Some(PatchEntry {
+                path: parse_diff_git_new_path(rest).unwrap_or_default(),
                 status: "modified".into(),
                 additions: 0,
                 deletions: 0,
+                bytes: offset..diff.len(),
             });
             in_hunk = false;
-        } else if line.starts_with("new file mode ") {
-            if let Some(entry) = &mut current {
-                entry.status = "added".into();
-            }
-        } else if line.starts_with("deleted file mode ") {
-            if let Some(entry) = &mut current {
-                entry.status = "deleted".into();
-            }
-        } else if line.starts_with("rename ") {
-            if let Some(entry) = &mut current {
-                entry.status = "renamed".into();
-            }
-        } else if line.starts_with("@@") {
-            in_hunk = true;
-        } else if in_hunk {
-            match line.as_bytes().first().copied() {
-                Some(b'+') => {
-                    if let Some(entry) = &mut current {
-                        entry.additions += 1;
-                    }
+        } else if let Some(entry) = &mut current {
+            if line.starts_with("@@") {
+                in_hunk = true;
+            } else if in_hunk {
+                match line.as_bytes().first() {
+                    Some(b'+') => entry.additions += 1,
+                    Some(b'-') => entry.deletions += 1,
+                    _ => {}
                 }
-                Some(b'-') => {
-                    if let Some(entry) = &mut current {
-                        entry.deletions += 1;
-                    }
+            } else {
+                if let Some(path) = patch_metadata_path(line) {
+                    entry.path = path.unwrap_or_default();
                 }
-                _ => {}
+                if line.starts_with("new file mode ") {
+                    entry.status = "added".into();
+                } else if line.starts_with("deleted file mode ") {
+                    entry.status = "deleted".into();
+                } else if line.starts_with("rename to ") {
+                    entry.status = "renamed".into();
+                } else if line.starts_with("copy to ") {
+                    entry.status = "copied".into();
+                }
             }
         }
+        offset += bytes.len();
     }
-    if let Some(entry) = current {
+    if let Some(entry) = current.filter(|entry| !entry.path.is_empty()) {
         entries.push(entry);
     }
     entries
@@ -1600,19 +1880,11 @@ fn patch_text(id: &str, path: Option<&str>) -> Result<Vec<u8>, BackendError> {
     let Some(path) = path else {
         return Ok(patch);
     };
-    let text = String::from_utf8_lossy(&patch);
-    let mut out = String::new();
-    let mut include = false;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            include = parse_diff_git_new_path(rest).is_some_and(|p| p == path);
-        }
-        if include {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    Ok(out.into_bytes())
+    Ok(patch_entries(&patch)
+        .into_iter()
+        .filter(|entry| entry.path == path)
+        .flat_map(|entry| patch[entry.bytes].iter().copied())
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -1638,14 +1910,16 @@ fn ensure_watcher(repo: PathBuf) -> broadcast::Sender<String> {
 
 async fn events_handler(
     AxumQuery(p): AxumQuery<EventsParams>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let tx = ensure_watcher(PathBuf::from(&p.repo));
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
+    let tx = watcher_for(&p.repo)
+        .await
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
     let rx = tx.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(payload) => Some(Ok(Event::default().data(payload))),
         Err(_) => None,
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 #[derive(RustEmbed)]
@@ -1686,7 +1960,12 @@ fn build_router(schema: AppSchema) -> Router {
         .layer(CompressionLayer::new().gzip(true))
         .layer(
             CorsLayer::new()
-                .allow_origin(Any)
+                // The bundled UI is same-origin. Only the documented
+                // portless dev frontend needs cross-origin API access.
+                .allow_origin([
+                    axum::http::HeaderValue::from_static("https://sa.localhost"),
+                    axum::http::HeaderValue::from_static("http://sa.localhost"),
+                ])
                 .allow_headers(Any)
                 .allow_methods(Any),
         )
@@ -2047,7 +2326,7 @@ rename to d.txt
 -old
 +new
 ";
-        let entries = patch_entries(diff);
+        let entries = patch_entries(diff.as_bytes());
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].path, "a.txt");
         assert_eq!(entries[0].status, "added");
@@ -2189,5 +2468,226 @@ diff --git a/h b/h
                 );
             }
         }
+    }
+
+    #[derive(Debug)]
+    struct TestRepo(PathBuf);
+
+    impl TestRepo {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("sa-test-{}-{nanos}-{id}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let repo = Self(dir.canonicalize().unwrap());
+            repo.git(&[
+                "init",
+                "--initial-branch=main",
+                "--object-format=sha1",
+                "--quiet",
+            ]);
+            repo.git(&["config", "user.name", "Synthetic Author"]);
+            repo.git(&["config", "user.email", "author@example.invalid"]);
+            repo.git(&["config", "commit.gpgSign", "false"]);
+            repo.git(&["config", "core.hooksPath", ".git/no-test-hooks"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .current_dir(&self.0)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn write(&self, path: &str, data: &[u8]) {
+            let loc = self.0.join(path);
+            std::fs::create_dir_all(loc.parent().unwrap()).unwrap();
+            std::fs::write(loc, data).unwrap();
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        async fn query(&self, query: &str, rev: &str) -> serde_json::Value {
+            let response = build_schema()
+                .execute(async_graphql::Request::new(query).variables(
+                    async_graphql::Variables::from_json(
+                        serde_json::json!({"repo": self.path(), "rev": rev}),
+                    ),
+                ))
+                .await;
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            response.data.into_json().unwrap()
+        }
+
+        async fn files(&self, rev: &str) -> Vec<serde_json::Value> {
+            self.query(
+                "query($repo:String!, $rev:String!) { files(repo:$repo, rev:$rev) { path status additions deletions visibleLines } }",
+                rev,
+            ).await["files"].as_array().unwrap().to_vec()
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unborn_repository_lists_working_and_staging_changes() {
+        let repo = TestRepo::new();
+        let data = repo
+            .query(
+                "query($repo:String!) { tree(repo:$repo) commits(repo:$repo) { sha } }",
+                "HEAD",
+            )
+            .await;
+        assert_eq!(data, serde_json::json!({"tree": [], "commits": []}));
+        assert!(repo.files("HEAD").await.is_empty());
+        assert!(repo.files("working").await.is_empty());
+        repo.write("first.txt", b"staged\n");
+        repo.git(&["add", "first.txt"]);
+        repo.write("first.txt", b"staged\nunstaged\n");
+        repo.write("second.txt", b"untracked\n");
+        let staging = repo.files("staging").await;
+        assert_eq!(staging.len(), 1);
+        assert_eq!(staging[0]["additions"], 1);
+        let working = repo.files("working").await;
+        assert_eq!(working.len(), 2);
+        assert_eq!(working[0]["additions"], 2);
+        assert_eq!(working[1]["status"], "untracked");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_commit_handles_quoted_paths_binary_and_non_utf8_content() {
+        let repo = TestRepo::new();
+        let new_path = "dir b/odd\tname => tail ";
+        repo.write(new_path, b"line \xff\n");
+        repo.write("binary", b"\0\x01");
+        // Construct a non-UTF-8 Unix filename without lossy conversion.
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::write(
+            repo.0.join(std::ffi::OsStr::from_bytes(b"invalid-\xff")),
+            b"hidden\n",
+        )
+        .unwrap();
+        repo.git(&["add", "--all"]);
+        repo.git(&["commit", "--quiet", "-m", "Root \x1f subject"]);
+        let files = repo.files("HEAD").await;
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "binary");
+        assert_eq!(files[0]["additions"], 0);
+        assert_eq!(files[1]["path"], new_path);
+        assert_eq!(files[1]["visibleLines"], 2);
+        let history = repo
+            .query(
+                "query($repo:String!) { commits(repo:$repo) { message author parents } }",
+                "HEAD",
+            )
+            .await;
+        assert_eq!(
+            history["commits"][0],
+            serde_json::json!({
+                "message": "Root \x1f subject", "author": "Synthetic Author", "parents": [],
+            })
+        );
+        let bytes = diff_text("HEAD", repo.path(), Some(new_path), false)
+            .await
+            .map_err(backend_error_text)
+            .unwrap();
+        assert!(bytes
+            .windows(b"line \xff\n".len())
+            .any(|chunk| chunk == b"line \xff\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_and_literal_file_selection_preserve_git_paths() {
+        let repo = TestRepo::new();
+        repo.write("original.txt", b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+        repo.write("bracket[1].txt", b"before\n");
+        repo.write("bracket1.txt", b"before\n");
+        repo.git(&["add", "--all"]);
+        repo.git(&["commit", "--quiet", "-m", "Initial"]);
+        let renamed = "dir b/renamed => literal.txt";
+        std::fs::create_dir(repo.0.join("dir b")).unwrap();
+        repo.git(&["mv", "original.txt", renamed]);
+        repo.write(renamed, b"one\ntwo\nthree\nfour\nfive\nsix\nchanged\n");
+        repo.write("bracket[1].txt", b"after\n");
+        repo.write("bracket1.txt", b"after\n");
+        repo.git(&["add", "--all"]);
+        repo.git(&["commit", "--quiet", "-m", "Rename"]);
+        for rev in ["HEAD^..HEAD", "HEAD^...HEAD"] {
+            let files = repo.files(rev).await;
+            assert_eq!(files.len(), 3);
+            let file = files.iter().find(|f| f["path"] == renamed).unwrap();
+            assert_eq!(file["status"], "renamed");
+            assert_eq!(file["additions"], 1);
+            assert_eq!(file["deletions"], 1);
+            assert!(file["visibleLines"].as_i64().unwrap() > 2);
+            let literal = diff_text(rev, repo.path(), Some("bracket[1].txt"), false)
+                .await
+                .map_err(backend_error_text)
+                .unwrap();
+            let literal = String::from_utf8(literal).unwrap();
+            assert!(literal.contains("+++ b/bracket[1].txt"));
+            assert!(!literal.contains("bracket1.txt"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untracked_symlinks_review_the_link_itself() {
+        let repo = TestRepo::new();
+        repo.write("target.txt", b"this is the linked file, not the link\n");
+        std::os::unix::fs::symlink("target.txt", repo.0.join("link.txt")).unwrap();
+        let link = diff_text("working", repo.path(), Some("link.txt"), false)
+            .await
+            .map_err(backend_error_text)
+            .unwrap();
+        let link = String::from_utf8(link).unwrap();
+        assert!(link.contains("new file mode 120000"));
+        assert!(link.contains("+target.txt\n"));
+        assert!(!link.contains("this is the linked file"));
+    }
+
+    #[test]
+    fn selected_stdin_patch_preserves_crlf_and_invalid_utf8_bytes() {
+        let patch = b"diff --git \"a/a\\tb\" \"b/a\\tb\"\r\nnew file mode 100644\r\n@@ -0,0 +1 @@\r\n+x\xff\r\n";
+        let id = register_stdin_patch(patch.to_vec());
+        assert_eq!(files_from_patch(&id).unwrap()[0].path, "a\tb");
+        assert_eq!(
+            patch_text(&id, Some("a\tb"))
+                .map_err(backend_error_text)
+                .unwrap(),
+            patch
+        );
+    }
+
+    #[test]
+    fn revision_and_file_arguments_validate_independently() {
+        assert!(validate_revision("HEAD~2...HEAD").is_ok());
+        assert!(validate_revision("--stat").is_err());
+        assert!(validate_revision("HEAD..-invalid").is_err());
+        assert!(validate_file_path("nested/bracket[1].txt").is_ok());
+        assert!(validate_file_path("/absolute").is_err());
+        assert!(validate_file_path("nested/../not-a-canonical-file").is_err());
     }
 }

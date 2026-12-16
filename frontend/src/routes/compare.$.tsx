@@ -68,8 +68,17 @@ function specShortLabel(spec: string): string {
   return shortSha(spec)
 }
 
-function fileSig(files: { path: string; additions: number; deletions: number }[]): string {
-  return files.map((x) => `${x.path}:${x.additions}:${x.deletions}`).join('|')
+function fileSig(files: FileEntry[]): string {
+  return JSON.stringify(
+    files.map((f) => [
+      f.path,
+      f.status,
+      f.additions,
+      f.deletions,
+      f.visibleLines,
+      f.visibleLinesSplit,
+    ]),
+  )
 }
 
 export const Route = createFileRoute('/compare/$')({
@@ -107,7 +116,7 @@ function ComparePage() {
   const [treeWStr, setTreeWStr] = usePreference<string>('rust-sa:compare-tree-w', '280')
   const treeW = Number(treeWStr) || 280
   const [helpOpen, setHelpOpen] = useState(false)
-  const [focusedIndex, setFocusedIndex] = useState(0)
+  const [focusedPath, setFocusedPath] = useState<string>()
   const [treeJump, setTreeJump] = useState<{ path: string; seq: number } | null>(null)
 
   useRootAttribute('data-theme', theme)
@@ -200,7 +209,16 @@ function ComparePage() {
     clear: clearComments,
   } = useComments(rev, repo, w)
 
-  const currentPath = paths[focusedIndex] ?? paths[0]
+  const currentPath = focusedPath && paths.includes(focusedPath) ? focusedPath : paths[0]
+  const jumpToFile = (path: string) => {
+    setFocusedPath(path)
+    setTreeJump((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }))
+  }
+  const jumpBy = (step: -1 | 1) => {
+    if (!currentPath || isDeepActiveInput()) return
+    const next = paths[paths.indexOf(currentPath) + step]
+    if (next) jumpToFile(next)
+  }
   const { base, head, separator } = parseSpec(rev)
 
   const onManualRefresh = async () => {
@@ -241,15 +259,11 @@ function ComparePage() {
       { hotkey: 'V', callback: () => !isDeepActiveInput() && currentPath && toggle(currentPath) },
       {
         hotkey: ']',
-        callback: () =>
-          !isDeepActiveInput() &&
-          paths.length &&
-          setFocusedIndex((i) => Math.min(i + 1, paths.length - 1)),
+        callback: () => jumpBy(1),
       },
       {
         hotkey: '[',
-        callback: () =>
-          !isDeepActiveInput() && paths.length && setFocusedIndex((i) => Math.max(i - 1, 0)),
+        callback: () => jumpBy(-1),
       },
       {
         hotkey: 'G',
@@ -300,9 +314,7 @@ function ComparePage() {
             }
             onSelectionChange={(selected) => {
               const path = selected.find((p) => paths.includes(p))
-              if (!path) return
-              setFocusedIndex(paths.indexOf(path))
-              setTreeJump((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }))
+              if (path) jumpToFile(path)
             }}
           />
         </aside>

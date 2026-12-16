@@ -81,7 +81,7 @@ export function FileTreeView({
   lineCountsRef.current = lineCounts
   const lastEmittedRef = useRef('')
   const emitSelection = useCallback((selectedPaths: readonly string[], force = false) => {
-    const key = selectedPaths.join('\n')
+    const key = JSON.stringify(selectedPaths)
     if (!force && key === lastEmittedRef.current) return
     lastEmittedRef.current = key
     onSelectionChangeRef.current?.(selectedPaths)
@@ -181,7 +181,7 @@ export function FileTreeView({
     } else if (event.key === 'Enter') {
       event.preventDefault()
       const focused = model.getFocusedPath()
-      const target = focused && !focused.endsWith('/') ? focused : matchingFiles[0]
+      const target = focused && matchingFiles.includes(focused) ? focused : matchingFiles[0]
       if (target) emitSelection([target], true)
     } else if (event.key === 'Escape' && query) {
       event.preventDefault()

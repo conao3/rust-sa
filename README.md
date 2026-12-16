@@ -98,6 +98,7 @@ sa diff open-review --spec working
 sa diff open-review --spec staging
 git diff | sa diff open-review --patch file:///dev/stdin
 sa diff open-review --spec working --no-open --port 7777
+sa diff open-review --spec main...HEAD --ignore-whitespace
 
 # Headless backend with embedded SPA static serving.
 sa server start-server
@@ -118,6 +119,8 @@ Parameters:
   `staging` (see `/compare/$spec` below).
 - `--patch <string>`: a unified diff. `file:///dev/stdin` reads it from
   stdin. `--spec` and `--patch` are mutually exclusive.
+- `--ignore-whitespace`: start a Git review with whitespace-only changes hidden.
+  This applies to `--spec`, not to an already-generated `--patch`.
 - `--port <integer>`: binds the headless server to a specific localhost
   port. When `--port` and `PORT` are both unset, the OS assigns a dynamic
   port.
@@ -202,9 +205,10 @@ flake.nix       Nix devShell (rust, node, pnpm, cargo-tauri, cargo-watch)
   `working` and `staging` resolve to `git diff HEAD` and
   `git diff --cached HEAD`, and can also participate in ranges
   (`<commit>..working`, `<commit>..staging`, `staging..working`, …).
-  Merge commits show first-parent diff. `?w=1` adds `-w` to ignore
-  whitespace. Toggle layout (unified/split) and whitespace from the
-  gear menu in the top bar.
+  Before the first commit, `working` shows staged, unstaged, and untracked
+  changes, and `staging` shows only the index. Merge commits show first-parent
+  diff. `?w=1` adds `-w` to ignore whitespace. Toggle layout (unified/split)
+  and whitespace from the gear menu in the top bar.
 - `/graph?repo=<abs>` — commit log + range picker.
   - Sticky `COMMITS` header, infinite scroll for older history.
   - `WORKING` / `STAGING` pseudo-rows pinned at the top, branches and
@@ -234,7 +238,11 @@ GET  /api/events       ?repo=                     SSE; per-repo, gitignore-aware
 ```
 
 `?repo=<absolute-path>` is required on every URL that touches a
-repository. There is no implicit default.
+repository. There is no implicit default. When specified, `path` is a literal
+repository-relative file path, not a Git pathspec. The UI/API list UTF-8 paths
+only; a path with another encoding is omitted without hiding neighboring files.
+Text patches containing non-UTF-8 bytes still load, with replacement characters
+where needed for display.
 
 ## Development
 

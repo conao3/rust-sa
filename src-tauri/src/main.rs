@@ -8,19 +8,16 @@ use cli::{
     Bytes, Cli, CliError, Command, DiffCommand, GetGraphqlSchemaOutput, GlobalArgs, OpenReviewArgs,
     OpenReviewOutput, SchemaCommand, ServerCommand, ServerEndpoints, StartServerArgs,
 };
-use conao3_sa::server::{build_schema, register_stdin_patch, spec_to_diff_args};
+use conao3_sa::server::{build_schema, register_stdin_patch};
 
 #[cfg(feature = "desktop")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "desktop")]
-use std::path::PathBuf;
+use tauri::{ipc::Channel, AppHandle, State, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(feature = "desktop")]
-use tauri::{AppHandle, State, WebviewUrl, WebviewWindowBuilder, ipc::Channel};
-
-#[cfg(feature = "desktop")]
-use conao3_sa::server::{AppSchema, BackendError, blob_text, diff_text, watcher_for};
+use conao3_sa::server::{blob_text, diff_text, watcher_for, AppSchema, BackendError};
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -67,7 +64,7 @@ async fn blob(rev: String, repo: String, path: String) -> Result<String, String>
 #[cfg(feature = "desktop")]
 #[tauri::command]
 async fn subscribe_events(repo: String, channel: Channel<String>) -> Result<(), String> {
-    let tx = watcher_for(PathBuf::from(&repo));
+    let tx = watcher_for(&repo).await?;
     let mut rx = tx.subscribe();
     tauri::async_runtime::spawn(async move {
         while let Ok(payload) = rx.recv().await {
@@ -131,7 +128,8 @@ fn repo_root(cwd: &Path) -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let root = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    String::from_utf8(root.to_vec()).map_err(|_| "repository path is not valid UTF-8".into())
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
@@ -223,9 +221,9 @@ fn open_review(global: &GlobalArgs, args: OpenReviewArgs) -> Result<(), CliError
                 CliError::Other(format!("failed to get current directory: {err}"))
             })?;
             let repo = repo_root(&cwd).map_err(CliError::Target)?;
-            let _ = spec_to_diff_args(&spec);
+            let whitespace = if args.ignore_whitespace { "&w=1" } else { "" };
             format!(
-                "/compare/{}?repo={}",
+                "/compare/{}?repo={}{whitespace}",
                 percent_encode(&spec),
                 percent_encode(&repo)
             )

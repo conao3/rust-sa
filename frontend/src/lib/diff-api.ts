@@ -61,7 +61,7 @@ function resolveRevPair(rev: string): RevPair | null {
     const base = rev.slice(0, doubleIdx)
     const head = rev.slice(doubleIdx + 2)
     if (isSpecialRev(base) || isSpecialRev(head)) return null
-    return { base, head }
+    return { base: base || 'HEAD', head: head || 'HEAD' }
   }
   return { base: `${rev}^`, head: rev }
 }
