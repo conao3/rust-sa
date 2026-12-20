@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/banner.png" alt="conao3-sa: Review git diffs and browse commit history on your own machine, with no upload" width="880"></p>
+<p align="center"><img src="docs/assets/banner.png" alt="sa: Review git diffs and browse commit history on your own machine, with no upload" width="880"></p>
 
 <p align="center"><strong>Review git diffs and browse commit history on your own machine, with no upload</strong></p>
 
@@ -6,7 +6,7 @@
 
 <p align="center"><a href="#install--run">Install &amp; run</a> | <a href="#development">Development</a> | <a href="#license">License</a></p>
 
-<h1>conao3-sa</h1>
+<h1>sa</h1>
 
 Local git diff & repo reviewer. Browse a working tree, walk the commit
 graph, and review diffs (file-tree, viewed state, inline comments,
