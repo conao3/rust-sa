@@ -31,7 +31,7 @@ export function ResizeHandle({
     }
   }, [dragging])
 
-  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+  const onPointerDown = (e: PointerEvent<HTMLInputElement>) => {
     e.preventDefault()
     const startX = e.clientX
     const startW = width
@@ -50,22 +50,23 @@ export function ResizeHandle({
   }
 
   return (
-    <div
-      // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role
-      role="separator"
-      aria-orientation="vertical"
+    <input
+      type="range"
       aria-label={ariaLabel}
-      aria-valuenow={Math.round(width)}
-      aria-valuemin={min}
-      aria-valuemax={max}
-      tabIndex={0}
+      min={min}
+      max={max}
+      value={Math.round(width)}
+      onChange={(e) => onWidthChange(e.currentTarget.valueAsNumber)}
       onPointerDown={onPointerDown}
       onKeyDown={(e) => {
-        if (e.key === 'ArrowLeft') onWidthChange(Math.max(min, width - 16))
-        else if (e.key === 'ArrowRight') onWidthChange(Math.min(max, width + 16))
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+        e.preventDefault()
+        const delta = e.key === 'ArrowLeft' ? -16 : 16
+        onWidthChange(Math.max(min, Math.min(max, width + delta)))
       }}
       className={clsx(
-        'w-1 cursor-col-resize select-none transition-colors',
+        'm-0 w-1 min-w-0 touch-none appearance-none self-stretch cursor-col-resize select-none transition-colors',
+        '[&::-webkit-slider-thumb]:appearance-none [&::-moz-range-thumb]:opacity-0',
         dragging ? 'bg-rust' : 'bg-hairline-soft hover:bg-rust',
       )}
     />
