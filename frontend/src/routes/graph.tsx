@@ -54,7 +54,7 @@ import { layoutGraph, type GraphNode } from '#/lib/git-graph'
 import { observeInView } from '#/lib/observer-pool'
 import { usePreference, useRootAttribute } from '#/lib/preference'
 import { useThemePreference } from '#/lib/server-preference'
-import { shortenSpec, shortSha } from '#/lib/short-sha'
+import { shortSha } from '#/lib/short-sha'
 
 function specAtPoint(clientX: number, clientY: number): string | null {
   const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null
@@ -242,7 +242,7 @@ function GraphPage() {
 
   const openSpecDiff = useCallback(
     (spec: string) => {
-      navigate({ to: '/compare/$', params: { _splat: shortenSpec(spec) }, search: { repo } })
+      navigate({ to: '/compare/$', params: { _splat: spec }, search: { repo } })
     },
     [navigate, repo],
   )
@@ -308,15 +308,15 @@ function GraphPage() {
 
   const openDiff = () => {
     if (!previewSpec) return
-    navigate({ to: '/compare/$', params: { _splat: shortenSpec(previewSpec) }, search: { repo } })
+    navigate({ to: '/compare/$', params: { _splat: previewSpec }, search: { repo } })
   }
 
   return (
     <div className="grid grid-rows-[var(--topbar-h)_1fr] h-full bg-bg text-ink">
       <TopBar
-        base={base ? (specialLabel(base) ?? shortSha(base)) : '—'}
+        base={base ? (specialLabel(base) ?? shortSha(base)) : '-'}
         head={
-          baseIsSpecial && !head ? undefined : head ? (specialLabel(head) ?? shortSha(head)) : '—'
+          baseIsSpecial && !head ? undefined : head ? (specialLabel(head) ?? shortSha(head)) : '-'
         }
         separator={baseIsSpecial && !head ? undefined : threeDot ? '...' : '..'}
         mode={mode}

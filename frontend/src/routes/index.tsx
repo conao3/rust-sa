@@ -27,6 +27,7 @@ import {
 import { executeGraphQL } from '#/lib/apollo'
 import { usePreference, useRootAttribute } from '#/lib/preference'
 import { useThemePreference } from '#/lib/server-preference'
+import { shortenSpec } from '#/lib/short-sha'
 
 export const Route = createFileRoute('/')({
   component: HomePage,
@@ -69,7 +70,8 @@ function HomePage() {
   }
 
   const openCompare = async (repo: string, spec = 'WORKING') => {
-    await record(repo, spec)
+    // The recents list is a convenience; failing to save it must not block a review.
+    await record(repo, spec).catch((err: unknown) => console.error('record recent failed', err))
     navigate({ to: '/compare/$', params: { _splat: spec }, search: { repo } })
   }
 
@@ -86,6 +88,8 @@ function HomePage() {
       }
       setRepoValue(validation.validateRepo.path)
       await openCompare(validation.validateRepo.path)
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : String(err))
     } finally {
       setSubmitting(false)
     }
@@ -187,7 +191,9 @@ function HomePage() {
                   >
                     <Eye size={14} aria-hidden="true" className="text-mute flex-shrink-0" />
                     <span className="text-ink-2 truncate">{entry.repo}</span>
-                    <span className="text-faint flex-shrink-0">{entry.spec ?? 'WORKING'}</span>
+                    <span className="text-faint flex-shrink-0">
+                      {shortenSpec(entry.spec ?? 'WORKING')}
+                    </span>
                   </button>
                   <RecentLinks repo={entry.repo} spec={entry.spec ?? 'WORKING'} />
                   <button

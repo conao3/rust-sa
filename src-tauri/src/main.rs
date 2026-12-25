@@ -14,6 +14,9 @@ use conao3_sa::server::{build_schema, register_stdin_patch};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "desktop")]
+use tokio::sync::broadcast::error::RecvError;
+
+#[cfg(feature = "desktop")]
 use tauri::{ipc::Channel, AppHandle, State, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(feature = "desktop")]
@@ -67,9 +70,15 @@ async fn subscribe_events(repo: String, channel: Channel<String>) -> Result<(), 
     let tx = watcher_for(&repo).await?;
     let mut rx = tx.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(payload) = rx.recv().await {
-            if channel.send(payload).is_err() {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(payload) => {
+                    if channel.send(payload).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
             }
         }
     });
@@ -245,23 +254,27 @@ fn open_review(global: &GlobalArgs, args: OpenReviewArgs) -> Result<(), CliError
     run_runtime(conao3_sa::server::run_on_port_with_callback(
         args.port,
         move |port| {
-            let review_url = format!("http://127.0.0.1:{port}{path}");
-            let browser_opened = open
-                && match open_browser(&review_url) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        eprintln!("{err}");
-                        false
-                    }
-                };
-            emit_output(
-                &global,
-                &OpenReviewOutput {
-                    review_url,
-                    browser_opened,
-                    endpoints: endpoints(port),
-                },
-            );
+            // The opener can run for as long as the browser does, so it must not
+            // hold back the server that the browser is about to load.
+            std::thread::spawn(move || {
+                let review_url = format!("http://127.0.0.1:{port}{path}");
+                let browser_opened = open
+                    && match open_browser(&review_url) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            eprintln!("{err}");
+                            false
+                        }
+                    };
+                emit_output(
+                    &global,
+                    &OpenReviewOutput {
+                        review_url,
+                        browser_opened,
+                        endpoints: endpoints(port),
+                    },
+                );
+            });
         },
     ))
 }

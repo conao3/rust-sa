@@ -10,7 +10,7 @@
 
 Local git diff & repo reviewer. Browse a working tree, walk the commit
 graph, and review diffs (file-tree, viewed state, inline comments,
-vim-flavoured keybindings) — all from your own machine, no upload.
+vim-flavoured keybindings), all from your own machine, no upload.
 
 Crate name: `conao3-sa`. Executable: `sa`.
 
@@ -28,13 +28,13 @@ surfaces are not stable.
 
 ### Prerequisites
 
-- Rust toolchain (1.95+) — install via [rustup](https://rustup.rs/) or
+- Rust toolchain (1.95+): install via [rustup](https://rustup.rs/) or
   the Nix devShell (`nix develop`).
 - A `git` binary on `PATH` (the backend shells out to it).
 - For the Tauri shell on Linux: `webkit2gtk-4.1`, `libsoup-3`,
   `gtk3` (see the Tauri docs for your distro).
 
-### Option A — install from crates.io
+### Option A: install from crates.io
 
 ```bash
 cargo install conao3-sa
@@ -56,7 +56,7 @@ launchers (`.app`, `.desktop`) start the bundle.
 The published crate **bundles a pre-built SPA**, so `sa` works out of
 the box without a Node/pnpm toolchain on the host.
 
-### Option B — install from source
+### Option B: install from source
 
 ```bash
 git clone https://github.com/conao3/rust-sa
@@ -123,7 +123,7 @@ Parameters:
   This applies to `--spec`, not to an already-generated `--patch`.
 - `--port <integer>`: binds the headless server to a specific localhost
   port. When `--port` and `PORT` are both unset, the OS assigns a dynamic
-  port.
+  port. An invalid `PORT` is reported on stderr and ignored.
 - `--open` / `--no-open`: launch the system browser for the review URL
   (default `--open`).
 
@@ -142,7 +142,7 @@ Common rules:
   error on the target side (not a git repository), `255` any other
   failure (port already in use).
 
-The first time you launch the desktop UI, you'll be on `/` — point it
+The first time you launch the desktop UI, you'll be on `/`. Point it
 at any local repo via the folder picker and you'll land in `/browse`.
 From there `graph` / `diff` are linked in the top bar. The headless
 server serves the SPA with deep-link fallback, so `/compare/<spec>` and
@@ -158,18 +158,18 @@ in browser `localStorage`.
 
 ## Stack
 
-- **Backend** (`src-tauri/`) — Rust, axum, async-graphql, Tauri 2.
+- **Backend** (`src-tauri/`): Rust, axum, async-graphql, Tauri 2.
   Shells out to `git` for diff / log / show / ls-tree / for-each-ref;
   serves the embedded SPA, GraphQL at `/api/graphql`, and SSE at `/api/events`.
-  Per-repo file watcher via notify-debouncer-mini, filtered through the
+  Per-repo file watcher via notify, filtered through the
   `ignore` crate so nested `.gitignore` and global excludes are honored.
   Preferences persist to `~/.config/sa/config.toml`.
-- **Frontend** (`frontend/`) — TanStack Start (React 19) on Vite +
+- **Frontend** (`frontend/`): TanStack Start (React 19) on Vite +
   Rolldown. React Compiler, TanStack Router / Form / Hotkeys, Apollo
   Client 4, react-aria-components, Tailwind v4. Diff rendering via
   `@pierre/diffs`, file tree via `@pierre/trees`, syntax highlighting
   via Shiki.
-- **Tooling** — oxlint, oxfmt, knip, tsc (via `make lint`); cargo-watch
+- **Tooling**: oxlint, oxfmt, knip, tsc (via `make lint`); cargo-watch
   for backend auto-reload; treefmt + nixfmt / rustfmt / prettier; flake
   devShell.
 
@@ -189,17 +189,18 @@ flake.nix       Nix devShell (rust, node, pnpm, cargo-tauri, cargo-watch)
 
 ## Routes
 
-- `/` — landing. Repo input + folder picker (fuzzy filter; click the
+- `/`: landing. Repo input + folder picker (fuzzy filter; click the
   `GIT` badge on any row to open it directly); recents list with
   per-row trash.
-- `/browse?repo=<abs>&path=<rel>&rev=<ref>` — repo browser. Closed
+- `/browse?repo=<abs>&path=<rel>&rev=<ref>`: repo browser. Closed
   tree on first paint; clicking a file fetches its content from
   `/api/blob` and renders it with Shiki. Blob & highlight are cached
-  by URL/path so revisits are instant. `rev` defaults to `HEAD`.
+  by URL/path so revisits are instant, and the refresh button drops the
+  cache. `rev` defaults to `HEAD`.
 
   ![Repository browser showing a TypeScript file next to the file tree](images/browse.png)
 
-- `/compare/$spec?repo=<abs>&w=1` — diff reviewer. `spec` accepts any
+- `/compare/$spec?repo=<abs>&w=1`: diff reviewer. `spec` accepts any
   git rev (`HEAD`, `main`, `v1.0`, `feature/foo`), a two-dot range
   (`main..feature`), or three-dot (`HEAD~3...HEAD`). The pseudos
   `working` and `staging` resolve to `git diff HEAD` and
@@ -209,7 +210,7 @@ flake.nix       Nix devShell (rust, node, pnpm, cargo-tauri, cargo-watch)
   changes, and `staging` shows only the index. Merge commits show first-parent
   diff. `?w=1` adds `-w` to ignore whitespace. Toggle layout (unified/split)
   and whitespace from the gear menu in the top bar.
-- `/graph?repo=<abs>` — commit log + range picker.
+- `/graph?repo=<abs>`: commit log + range picker.
   - Sticky `COMMITS` header, infinite scroll for older history.
   - `WORKING` / `STAGING` pseudo-rows pinned at the top, branches and
     tags as collapsible sections (with a fuzzy filter when there are
@@ -221,21 +222,23 @@ flake.nix       Nix devShell (rust, node, pnpm, cargo-tauri, cargo-watch)
 
   ![Commit graph with one commit selected and its diff beside the history](images/graph.png)
 
-- `/preference` — settings. Theme (light/dark) is persisted to
+- `/preference`: settings. Theme (light/dark) is persisted to
   `~/.config/sa/config.toml`; display options (layout, density,
   pane widths) live in localStorage.
-- `/design` — design tokens & palette reference.
+- `/design`: design tokens & palette reference.
 
 ## Backend API
 
 ```
-POST /api/graphql      health, preferences, listDir, commits(limit, skip, repo),
-                       files(rev, repo, w), branches(repo), tags(repo),
-                       tree(repo, rev), setPreferences(theme)
+POST /api/graphql      schema in frontend/schema.graphql
 GET  /api/diff         ?rev=&path=&repo=[&w=1]   text/x-diff, gzip
+                       ?patch=<id>[&path=]       a patch given with --patch
 GET  /api/blob         ?rev=&path=&repo=         text/plain, gzip
 GET  /api/events       ?repo=                     SSE; per-repo, gitignore-aware
 ```
+
+The server listens on 127.0.0.1 only. `/api/graphql` rejects requests that a
+browser marks as cross-site, except from the `sa.localhost` dev frontend.
 
 `?repo=<absolute-path>` is required on every URL that touches a
 repository. There is no implicit default. When specified, `path` is a literal
@@ -247,7 +250,7 @@ where needed for display.
 ## Development
 
 For working on rust-sa itself (auto-rebuild backend, vite HMR for
-frontend). Requires Nix with flakes (provides rust, node 24, pnpm 10,
+frontend). Requires Nix with flakes (provides rust, node 26, pnpm 12,
 cargo-tauri, cargo-watch). Otherwise install those tools manually.
 
 ```bash
@@ -315,22 +318,23 @@ for `sa` vs 79–105 MB for `difit` (large: 17.6 MB vs 105 MB).
 ## Lint / format
 
 ```bash
-make lint     # cargo check + cargo clippy + tsc + oxlint + oxfmt --check + knip
-make fmt      # treefmt (rustfmt + prettier + nixfmt) + oxfmt --write
+make lint     # cargo fmt --check + cargo clippy + tsc + oxlint + oxfmt --check + knip
+make fmt      # cargo fmt + oxfmt --write
+nix fmt       # treefmt (rustfmt + prettier + nixfmt)
 ```
 
 ## Notable design choices
 
 - `/browse` caches blob fetches **and** Shiki highlight output by URL
-  and `(path, theme, content prefix)`, so flipping between files is
+  and `(theme, language, content)`, so flipping between files is
   instant after the first visit. The `loading…` indicator is deferred
-  200 ms — cache hits never get to show it, only cold fetches do.
+  200 ms: cache hits never get to show it, only cold fetches do.
 - `ignore` crate is used in the watcher so SSE only fires for paths the
   target repo actually cares about (nested `.gitignore`, `info/exclude`,
   global excludes via `core.excludesFile`). Directory-level notify
   events are skipped to suppress spurious refreshes when generated
   files inside ignored directories churn.
-- Watcher events are debounced (3 s) and the frontend additionally
+- Watcher events are coalesced into 2 s windows and the frontend additionally
   debounces SSE (1.5 s) plus compares the file-list signature before
   flipping any `live` UI, so background dev servers (e.g. Next.js
   rebuilding `.next/`) never flicker the diff view.
@@ -354,4 +358,4 @@ The `Release` workflow bumps the version in `src-tauri/Cargo.toml`, builds the S
 
 ## License
 
-MIT
+Apache-2.0

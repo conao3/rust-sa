@@ -2,8 +2,9 @@ use async_graphql::{EmptySubscription, InputObject, Object, Schema, SimpleObject
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
 use axum::{
     body::Body,
-    extract::Query as AxumQuery,
-    http::{header, StatusCode, Uri},
+    extract::{Query as AxumQuery, Request},
+    http::{header, HeaderMap, StatusCode, Uri},
+    middleware::{from_fn, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -146,6 +147,37 @@ struct Preferences {
     theme: String,
 }
 
+/// Serializes read-modify-write cycles on the files under the config directory
+/// so concurrent mutations cannot drop each other's changes.
+static STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Replace `path` in one step so readers never observe a partial file. A
+/// symlinked `path` keeps its link and the target is replaced.
+fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut temp = target.clone().into_os_string();
+    temp.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = PathBuf::from(temp);
+    let result = std::fs::write(&temp, body)
+        .and_then(|()| match std::fs::metadata(&target) {
+            Ok(meta) => std::fs::set_permissions(&temp, meta.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&temp, &target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 fn config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -172,11 +204,8 @@ fn load_preferences() -> Preferences {
 
 fn save_preferences(prefs: &Preferences) -> std::io::Result<()> {
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let body = toml::to_string_pretty(prefs).map_err(std::io::Error::other)?;
-    std::fs::write(path, body)
+    write_atomic(&path, body.as_bytes())
 }
 
 fn comments_dir() -> PathBuf {
@@ -203,11 +232,8 @@ fn load_recents() -> std::io::Result<Vec<RecentEntry>> {
 
 fn save_recents(recents: &[RecentEntry]) -> std::io::Result<()> {
     let path = recents_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let body = serde_json::to_string_pretty(recents).map_err(std::io::Error::other)?;
-    std::fs::write(path, body)
+    write_atomic(&path, body.as_bytes())
 }
 
 async fn comment_path(repo: &str, rev: &str, ignore_ws: bool) -> async_graphql::Result<PathBuf> {
@@ -230,11 +256,8 @@ fn load_comments(path: &Path) -> std::io::Result<Vec<ReviewComment>> {
 }
 
 fn save_comments(path: &Path, comments: &[ReviewComment]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let body = serde_json::to_string_pretty(comments).map_err(std::io::Error::other)?;
-    std::fs::write(path, body)
+    write_atomic(path, body.as_bytes())
 }
 
 fn now_millis() -> u128 {
@@ -245,14 +268,16 @@ fn now_millis() -> u128 {
 }
 
 fn new_comment_id(input: &ReviewCommentInput) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let body = format!(
-        "{}\0{}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}",
         input.path,
         input.side,
         input.start_line_number,
         input.end_line_number,
         input.author,
-        now_millis()
+        now_millis(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
     );
     format!("c{:x}", hash64(body.as_bytes()))
 }
@@ -425,7 +450,6 @@ impl Query {
             numstat.map_err(|e| async_graphql::Error::new(format!("git numstat: {e}")))?;
         let name_status =
             name_status.map_err(|e| async_graphql::Error::new(format!("git name-status: {e}")))?;
-        let mut visible = visible.map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
         if !numstat.status.success() || !name_status.status.success() {
             return Err(async_graphql::Error::new(format!(
                 "git {rev}: {}{}",
@@ -433,6 +457,7 @@ impl Query {
                 String::from_utf8_lossy(&name_status.stderr),
             )));
         }
+        let mut visible = visible.map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
         let untracked = if plan.include_untracked {
             untracked_files(&cwd, None)
                 .await
@@ -465,6 +490,11 @@ impl Query {
             );
         }
         for (path, status) in parse_name_status(&name_status.stdout) {
+            // `--name-status -w` still reports files whose only changes are
+            // whitespace, while `--numstat -w` and the patch omit them.
+            if w.unwrap_or(false) && !entries.contains_key(path) {
+                continue;
+            }
             let (vis_u, vis_s) = visible
                 .get(path)
                 .map(|v| (v.unified, v.split))
@@ -617,7 +647,7 @@ impl Query {
 async fn run_for_each_ref(repo: &str, patterns: &[&str]) -> async_graphql::Result<Vec<GitRef>> {
     let mut args: Vec<&str> = vec![
         "for-each-ref",
-        "--format=%(refname:short)%09%(objectname:short)%09%(HEAD)",
+        "--format=%(refname:short)%09%(objectname:short)%09%(HEAD)%09%(symref)",
     ];
     args.extend(patterns);
     let output = tokio::process::Command::new("git")
@@ -638,16 +668,19 @@ async fn run_for_each_ref(repo: &str, patterns: &[&str]) -> async_graphql::Resul
     let refs = s
         .lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.splitn(3, '\t').collect();
+            let parts: Vec<&str> = line.splitn(4, '\t').collect();
             if parts.len() < 2 {
                 return None;
             }
-            let name = parts[0].to_string();
-            if name == "origin/HEAD" || name.ends_with("/HEAD") {
+            // refs/remotes/<remote>/HEAD is a pointer to another listed branch.
+            if parts
+                .get(3)
+                .is_some_and(|symref| symref.starts_with("refs/remotes/"))
+            {
                 return None;
             }
             Some(GitRef {
-                name,
+                name: parts[0].to_string(),
                 short_sha: parts[1].to_string(),
                 is_current: parts.get(2).is_some_and(|s| *s == "*"),
             })
@@ -661,6 +694,7 @@ pub struct Mutation;
 #[Object]
 impl Mutation {
     async fn set_preferences(&self, theme: Option<String>) -> async_graphql::Result<Preferences> {
+        let _guard = STORE_LOCK.lock().await;
         let mut prefs = load_preferences();
         if let Some(t) = theme {
             if t != "light" && t != "dark" {
@@ -687,6 +721,7 @@ impl Mutation {
             )));
         }
         let path = comment_path(&repo, &rev, w.unwrap_or(false)).await?;
+        let _guard = STORE_LOCK.lock().await;
         let mut comments = load_comments(&path)
             .map_err(|e| async_graphql::Error::new(format!("load comments: {e}")))?;
         comments.push(ReviewComment {
@@ -712,6 +747,7 @@ impl Mutation {
         id: String,
     ) -> async_graphql::Result<Vec<ReviewComment>> {
         let path = comment_path(&repo, &rev, w.unwrap_or(false)).await?;
+        let _guard = STORE_LOCK.lock().await;
         let comments = load_comments(&path)
             .map_err(|e| async_graphql::Error::new(format!("load comments: {e}")))?;
         let next = comments
@@ -730,6 +766,7 @@ impl Mutation {
         w: Option<bool>,
     ) -> async_graphql::Result<Vec<ReviewComment>> {
         let path = comment_path(&repo, &rev, w.unwrap_or(false)).await?;
+        let _guard = STORE_LOCK.lock().await;
         save_comments(&path, &[])
             .map_err(|e| async_graphql::Error::new(format!("save comments: {e}")))?;
         Ok(Vec::new())
@@ -743,6 +780,7 @@ impl Mutation {
         let repo = resolve_repo(&repo)
             .await
             .map_err(async_graphql::Error::new)?;
+        let _guard = STORE_LOCK.lock().await;
         let mut recents =
             load_recents().map_err(|e| async_graphql::Error::new(format!("load recents: {e}")))?;
         let previous = recents
@@ -765,6 +803,7 @@ impl Mutation {
     }
 
     async fn remove_recent(&self, repo: String) -> async_graphql::Result<Vec<RecentEntry>> {
+        let _guard = STORE_LOCK.lock().await;
         let mut recents =
             load_recents().map_err(|e| async_graphql::Error::new(format!("load recents: {e}")))?;
         recents.retain(|entry| entry.repo != repo);
@@ -884,6 +923,25 @@ async fn graphql_handler(schema: Extension<AppSchema>, req: GraphQLRequest) -> G
     schema.execute(req.into_inner()).await.into()
 }
 
+/// Origins of the portless dev frontend, which calls the API cross-site.
+const DEV_ORIGINS: [&str; 2] = ["https://sa.localhost", "http://sa.localhost"];
+
+/// Browsers send some cross-site POST requests without a CORS preflight, so an
+/// unrelated web page could run mutations. Requests from other clients carry no
+/// `Sec-Fetch-Site` header and pass through.
+fn is_untrusted_cross_site(headers: &HeaderMap) -> bool {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    header("sec-fetch-site") == Some("cross-site")
+        && !header("origin").is_some_and(|origin| DEV_ORIGINS.contains(&origin))
+}
+
+async fn reject_cross_site(req: Request, next: Next) -> Response {
+    if is_untrusted_cross_site(req.headers()) {
+        return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
+    }
+    next.run(req).await
+}
+
 #[derive(Deserialize)]
 struct DiffParams {
     rev: Option<String>,
@@ -986,6 +1044,23 @@ async fn diff_plan_for_rev(
                 .push(String::from_utf8_lossy(&output.stdout).trim().to_owned());
         }
     }
+    if plan.subcmd == "show" {
+        // `git show` prints an annotated tag's header ahead of its commit.
+        // Leave the revision as is when it does not name a commit, so that
+        // `git show` reports the error.
+        let output = tokio::process::Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{rev}^{{commit}}"))
+            .output()
+            .await
+            .map_err(|e| BackendError::Internal(format!("git rev-parse failed: {e}")))?;
+        if output.status.success() {
+            plan.args.pop();
+            plan.args
+                .push(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        }
+    }
     if ignore_ws {
         plan.args.insert(0, "-w".into());
     }
@@ -1073,6 +1148,66 @@ fn base_diff_plan(rev: &str) -> DiffPlan {
     }
 }
 
+enum HunkLine {
+    Addition,
+    Deletion,
+    Context,
+}
+
+/// Lines still owed to the current hunk according to its `@@` header. Text
+/// after the last hunk, such as the `-- ` signature of `git format-patch`, is
+/// not part of the diff.
+#[derive(Default)]
+struct HunkCursor {
+    old: u64,
+    new: u64,
+}
+
+impl HunkCursor {
+    fn from_header(line: &str) -> Self {
+        let count = |sign: char| {
+            let range = line
+                .split_whitespace()
+                .skip(1)
+                .find_map(|part| part.strip_prefix(sign))?;
+            match range.split_once(',') {
+                Some((_, count)) => count.parse().ok(),
+                None => Some(1),
+            }
+        };
+        match (count('-'), count('+')) {
+            (Some(old), Some(new)) => Self { old, new },
+            _ => Self {
+                old: u64::MAX,
+                new: u64::MAX,
+            },
+        }
+    }
+
+    fn advance(&mut self, line: &str) -> Option<HunkLine> {
+        if self.old == 0 && self.new == 0 {
+            return None;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => {
+                self.new = self.new.saturating_sub(1);
+                Some(HunkLine::Addition)
+            }
+            Some(b'-') => {
+                self.old = self.old.saturating_sub(1);
+                Some(HunkLine::Deletion)
+            }
+            // Some tools strip the trailing space of an empty context line.
+            Some(b' ') | None => {
+                self.old = self.old.saturating_sub(1);
+                self.new = self.new.saturating_sub(1);
+                Some(HunkLine::Context)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VisibleLines {
     unified: i32,
@@ -1086,6 +1221,7 @@ struct VisibleLineCounter {
     split_body: i32,
     hunks: i32,
     in_hunk: bool,
+    cursor: HunkCursor,
     group_adds: i32,
     group_dels: i32,
 }
@@ -1099,6 +1235,7 @@ impl VisibleLineCounter {
             split_body: 0,
             hunks: 0,
             in_hunk: false,
+            cursor: HunkCursor::default(),
             group_adds: 0,
             group_dels: 0,
         }
@@ -1117,26 +1254,27 @@ impl VisibleLineCounter {
             self.flush_group();
             self.hunks += 1;
             self.in_hunk = true;
+            self.cursor = HunkCursor::from_header(line);
         } else if !self.in_hunk {
             if let Some(path) = patch_metadata_path(line) {
                 self.current_path = path;
             }
         } else {
-            match line.as_bytes().first().copied() {
-                Some(b'+') => {
+            match self.cursor.advance(line) {
+                Some(HunkLine::Addition) => {
                     self.unified_body += 1;
                     self.group_adds += 1;
                 }
-                Some(b'-') => {
+                Some(HunkLine::Deletion) => {
                     self.unified_body += 1;
                     self.group_dels += 1;
                 }
-                Some(b' ') => {
+                Some(HunkLine::Context) => {
                     self.unified_body += 1;
                     self.flush_group();
                     self.split_body += 1;
                 }
-                _ => {}
+                None => {}
             }
         }
     }
@@ -1709,7 +1847,9 @@ pub async fn blob_text(rev: &str, repo: &str, path: &str) -> Result<Vec<u8>, Bac
     let target = format!("{rev}:{path}");
     let output = tokio::process::Command::new("git")
         .current_dir(PathBuf::from(repo))
-        .args(["show", "--no-textconv", "--end-of-options", &target, "--"])
+        // The missing-path checks below match untranslated messages.
+        .env("LC_ALL", "C")
+        .args(["cat-file", "blob", &target])
         .output()
         .await
         .map_err(|e| BackendError::Internal(format!("git failed: {e}")))?;
@@ -1725,7 +1865,7 @@ pub async fn blob_text(rev: &str, repo: &str, path: &str) -> Result<Vec<u8>, Bac
             return Ok(Vec::new());
         }
         return Err(BackendError::NotFound(format!(
-            "git show {target}: {stderr}"
+            "git cat-file {target}: {stderr}"
         )));
     }
     Ok(output.stdout)
@@ -1783,6 +1923,7 @@ fn patch_entries(diff: &[u8]) -> Vec<PatchEntry> {
     let mut entries = Vec::new();
     let mut current: Option<PatchEntry> = None;
     let mut in_hunk = false;
+    let mut cursor = HunkCursor::default();
     let mut offset = 0;
     for bytes in diff.split_inclusive(|&b| b == b'\n') {
         let line = String::from_utf8_lossy(bytes);
@@ -1805,10 +1946,11 @@ fn patch_entries(diff: &[u8]) -> Vec<PatchEntry> {
         } else if let Some(entry) = &mut current {
             if line.starts_with("@@") {
                 in_hunk = true;
+                cursor = HunkCursor::from_header(line);
             } else if in_hunk {
-                match line.as_bytes().first() {
-                    Some(b'+') => entry.additions += 1,
-                    Some(b'-') => entry.deletions += 1,
+                match cursor.advance(line) {
+                    Some(HunkLine::Addition) => entry.additions += 1,
+                    Some(HunkLine::Deletion) => entry.deletions += 1,
                     _ => {}
                 }
             } else {
@@ -1951,7 +2093,10 @@ async fn static_handler(uri: Uri) -> Response {
 
 fn build_router(schema: AppSchema) -> Router {
     Router::new()
-        .route("/api/graphql", post(graphql_handler))
+        .route(
+            "/api/graphql",
+            post(graphql_handler).layer(from_fn(reject_cross_site)),
+        )
         .route("/api/diff", get(diff_handler))
         .route("/api/blob", get(blob_handler))
         .route("/api/events", get(events_handler))
@@ -1962,10 +2107,7 @@ fn build_router(schema: AppSchema) -> Router {
             CorsLayer::new()
                 // The bundled UI is same-origin. Only the documented
                 // portless dev frontend needs cross-origin API access.
-                .allow_origin([
-                    axum::http::HeaderValue::from_static("https://sa.localhost"),
-                    axum::http::HeaderValue::from_static("http://sa.localhost"),
-                ])
+                .allow_origin(DEV_ORIGINS.map(axum::http::HeaderValue::from_static))
                 .allow_headers(Any)
                 .allow_methods(Any),
         )
@@ -2076,7 +2218,7 @@ const WATCH_WINDOW: Duration = Duration::from_secs(2);
 /// directory is being rewritten in a hot loop (a build artifact, log file, or
 /// temp file that slipped past gitignore). The kernel hands every event to the
 /// notify reader thread, so reacting to each one pins a CPU core for no
-/// user-visible benefit — instead we unwatch the offending directory once and
+/// user-visible benefit. Instead we unwatch the offending directory once and
 /// log it. This is the guard against the "sa pegs 240% CPU for hours" runaway.
 const WATCH_FLOOD: u64 = 4000;
 
@@ -2118,7 +2260,7 @@ fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
 
         // Once we've decided to emit this window, or we've already spent the
         // relevance budget, every further event is a single atomic add above
-        // plus this load — no syscalls, no allocation, no gitignore matching.
+        // plus this load: no syscalls, no allocation, no gitignore matching.
         if cb_dirty.load(Ordering::Relaxed) || n >= WATCH_RELEVANCE_BUDGET {
             return;
         }
@@ -2209,10 +2351,15 @@ where
     let schema = build_schema();
     let app = build_router(schema);
     let port: u16 = port.unwrap_or_else(|| {
-        std::env::var("PORT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+        let Ok(value) = std::env::var("PORT") else {
+            return 0;
+        };
+        value.trim().parse().unwrap_or_else(|_| {
+            if !value.trim().is_empty() {
+                eprintln!("ignoring invalid PORT {value:?}; using a dynamic port");
+            }
+            0
+        })
     });
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = TcpListener::bind(addr).await?;
@@ -2346,7 +2493,7 @@ rename to d.txt
     fn paired_change_group_collapses_in_split_mode() {
         // One hunk, 1 deletion immediately followed by 1 addition. Pierre
         // pairs them onto a single visual row in split mode, so split count
-        // must be smaller than unified — this is the invariant that the
+        // must be smaller than unified. This is the invariant that the
         // "gap between files" regression keeps tripping over.
         let diff = "\
 diff --git a/a b/a
@@ -2547,6 +2694,174 @@ diff --git a/h b/h
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn annotated_tag_reviews_the_tagged_commit() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", b"one\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write("a.txt", b"two\n");
+        repo.write("b.txt", b"new\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "needle"]);
+        repo.git(&["config", "tag.gpgSign", "false"]);
+        repo.git(&["tag", "-a", "v1", "-m", "release\tnotes"]);
+        let expected = repo.files("HEAD").await;
+        assert_eq!(expected[0]["additions"], 1);
+        assert_eq!(expected[1]["status"], "added");
+        assert_eq!(repo.files("v1").await, expected);
+        assert_eq!(repo.files(":/needle").await, expected);
+        let tag = diff_text("v1", repo.path(), None, false).await;
+        assert!(tag.is_ok_and(|diff| diff.starts_with(b"diff --git ")));
+    }
+
+    #[tokio::test]
+    async fn blob_missing_from_a_revision_is_empty() {
+        let repo = TestRepo::new();
+        repo.git(&["commit", "--allow-empty", "-qm", "base"]);
+        repo.write("a.txt", b"one\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "add"]);
+        repo.git(&["rm", "-q", "--cached", "a.txt"]);
+        let blob = |rev: &'static str, path: &'static str| blob_text(rev, repo.path(), path);
+        assert!(blob("HEAD", "a.txt").await.is_ok_and(|b| b == b"one\n"));
+        assert!(blob("HEAD^", "a.txt").await.is_ok_and(|b| b.is_empty()));
+        assert!(blob("HEAD", "gone.txt").await.is_ok_and(|b| b.is_empty()));
+        assert!(matches!(
+            blob("missing", "a.txt").await,
+            Err(BackendError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ignoring_whitespace_hides_whitespace_only_files() {
+        let repo = TestRepo::new();
+        repo.git(&["config", "core.fileMode", "true"]);
+        for path in ["indent.txt", "mode.sh", "old.txt", "text.txt"] {
+            repo.write(path, format!("{path}\nsecond\nthird\n").as_bytes());
+        }
+        repo.write("image.bin", b"\0one");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write("indent.txt", b"indent.txt\n  second\nthird\n");
+        repo.write("text.txt", b"text.txt\nchanged\nthird\n");
+        repo.write("image.bin", b"\0two");
+        repo.git(&["mv", "old.txt", "new.txt"]);
+        repo.git(&["update-index", "--chmod=+x", "mode.sh"]);
+        repo.git(&["add", "indent.txt", "text.txt", "image.bin"]);
+        let response = repo
+            .query(
+                "query($repo:String!, $rev:String!) { files(repo:$repo, rev:$rev, w:true) { path } }",
+                "staging",
+            )
+            .await;
+        let paths: Vec<_> = response["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["image.bin", "mode.sh", "new.txt", "text.txt"]);
+        assert_eq!(repo.files("staging").await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn branches_omit_the_remote_head_pointer() {
+        let repo = TestRepo::new();
+        repo.git(&["commit", "--allow-empty", "-qm", "base"]);
+        repo.git(&["branch", "topic/HEAD"]);
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        let response = repo
+            .query(
+                "query($repo:String!) { branches(repo:$repo) { name isCurrent } }",
+                "HEAD",
+            )
+            .await;
+        assert_eq!(
+            response["branches"],
+            serde_json::json!([
+                {"name": "main", "isCurrent": true},
+                {"name": "topic/HEAD", "isCurrent": false},
+                {"name": "origin/main", "isCurrent": false},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_revision_reports_the_git_message() {
+        let repo = TestRepo::new();
+        repo.git(&["commit", "--allow-empty", "-qm", "base"]);
+        let request = async_graphql::Request::new(
+            "query($repo:String!) { files(repo:$repo, rev:\"missing\") { path } }",
+        )
+        .variables(async_graphql::Variables::from_json(
+            serde_json::json!({"repo": repo.path()}),
+        ));
+        let response = build_schema().execute(request).await;
+        assert!(
+            response.errors[0].message.contains("missing'"),
+            "{:?}",
+            response.errors
+        );
+    }
+
+    #[test]
+    fn format_patch_signature_is_not_a_deletion() {
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n\n-two\n+2\n-- \n2.43.0\n\n";
+        let entries = patch_entries(patch.as_bytes());
+        assert_eq!((entries[0].additions, entries[0].deletions), (1, 1));
+        let lines = count(patch, "a.txt");
+        assert_eq!((lines.unified, lines.split), (5, 4));
+    }
+
+    #[test]
+    fn cross_site_requests_are_limited_to_the_dev_frontend() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        axum::http::HeaderName::from_static(name),
+                        axum::http::HeaderValue::from_static(value),
+                    )
+                })
+                .collect::<HeaderMap>()
+        };
+        let cross = ("sec-fetch-site", "cross-site");
+        assert!(is_untrusted_cross_site(&headers(&[cross])));
+        assert!(is_untrusted_cross_site(&headers(&[
+            cross,
+            ("origin", "https://example.com")
+        ])));
+        assert!(!is_untrusted_cross_site(&headers(&[
+            cross,
+            ("origin", "https://sa.localhost")
+        ])));
+        assert!(!is_untrusted_cross_site(&headers(&[(
+            "sec-fetch-site",
+            "same-origin"
+        )])));
+        assert!(!is_untrusted_cross_site(&headers(&[])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_symlinks_and_leaves_no_temporary_files() {
+        let repo = TestRepo::new();
+        repo.write("real/config.toml", b"old");
+        let link = repo.0.join("config.toml");
+        std::os::unix::fs::symlink("real/config.toml", &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(repo.0.join("real")).unwrap().count(), 1);
     }
 
     #[tokio::test]

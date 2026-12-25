@@ -4,7 +4,7 @@ import { isTauri } from '#/lib/apollo'
 const cache = new Map<string, Promise<string>>()
 
 function cacheKey(rev: string, repo: string, path: string): string {
-  return `${rev}|${repo}|${path}`
+  return JSON.stringify([rev, repo, path])
 }
 
 async function loadBlob(rev: string, repo: string, path: string): Promise<string> {
@@ -19,12 +19,17 @@ async function loadBlob(rev: string, repo: string, path: string): Promise<string
   return r.text()
 }
 
+/** Drop every blob: a rev such as HEAD or a branch can move between fetches. */
+export function clearBlobCache(): void {
+  cache.clear()
+}
+
 export function fetchBlob(rev: string, repo: string, path: string): Promise<string> {
   const key = cacheKey(rev, repo, path)
   const existing = cache.get(key)
   if (existing) return existing
   const promise = loadBlob(rev, repo, path).catch((err: unknown) => {
-    cache.delete(key)
+    if (cache.get(key) === promise) cache.delete(key)
     throw err
   })
   cache.set(key, promise)

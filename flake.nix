@@ -76,7 +76,7 @@
 
           conao3-sa = rustPlatform.buildRustPackage (finalAttrs: {
             pname = "conao3-sa";
-            version = "0.1.4";
+            version = (pkgs.lib.importTOML ./src-tauri/Cargo.toml).package.version;
 
             src = pkgs.lib.cleanSource ./.;
 
@@ -120,6 +120,8 @@
 
             buildInputs = tauriBuildInputs;
 
+            nativeCheckInputs = [ pkgs.git ];
+
             postInstall = ''
               mkdir -p "$out/bin"
               candidate="$(find "$out" -type f -perm -111 \
@@ -144,7 +146,7 @@
             meta = {
               description = "Local git diff reviewer with a TanStack Start frontend and an axum/async-graphql backend";
               homepage = "https://github.com/conao3/rust-sa";
-              license = pkgs.lib.licenses.mit;
+              license = pkgs.lib.licenses.asl20;
               mainProgram = "sa";
               platforms = pkgs.lib.platforms.linux ++ pkgs.lib.platforms.darwin;
             };

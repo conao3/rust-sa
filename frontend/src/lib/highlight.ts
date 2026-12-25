@@ -75,12 +75,12 @@ const BASENAME_LANG: Record<string, BundledLanguage> = {
   makefile: 'makefile',
 }
 
-function detectLang(path: string): BundledLanguage | 'text' {
+export function detectLang(path: string): BundledLanguage | 'text' {
   const lower = path.toLowerCase()
   const base = lower.split('/').pop() ?? lower
-  if (base in BASENAME_LANG) return BASENAME_LANG[base]
+  if (Object.hasOwn(BASENAME_LANG, base)) return BASENAME_LANG[base]
   const ext = base.includes('.') ? base.split('.').pop()! : ''
-  return EXT_LANG[ext] ?? 'text'
+  return Object.hasOwn(EXT_LANG, ext) ? EXT_LANG[ext] : 'text'
 }
 
 const cache = new Map<string, Promise<string>>()
@@ -91,7 +91,7 @@ export function highlightCode(
   theme: 'light' | 'dark',
 ): Promise<string> {
   const lang = detectLang(path)
-  const key = `${theme}:${lang}:${path}:${code.length}:${code.slice(0, 64)}`
+  const key = `${theme}:${lang}:${code}`
   const existing = cache.get(key)
   if (existing) return existing
   const promise = codeToHtml(code, {

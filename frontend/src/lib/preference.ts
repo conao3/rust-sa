@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 export function usePreference<T extends string>(key: string, fallback: T): [T, (next: T) => void] {
   const [value, setValue] = useState<T>(fallback)
@@ -9,12 +9,15 @@ export function usePreference<T extends string>(key: string, fallback: T): [T, (
     if (raw) setValue(raw as T)
   }, [key])
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    window.localStorage.setItem(key, value)
-  }, [key, value])
+  const update = useCallback(
+    (next: T) => {
+      setValue(next)
+      window.localStorage.setItem(key, next)
+    },
+    [key],
+  )
 
-  return [value, setValue]
+  return [value, update]
 }
 
 export function useRootAttribute(name: string, value: string) {

@@ -28,4 +28,4 @@ fmt:
 
 .PHONY: clean
 clean:
-	rm -rf dist .tanstack .output src/graphql/generated
+	rm -rf dist .tanstack .output

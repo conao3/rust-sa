@@ -200,7 +200,7 @@ function ComparePage() {
   )
   const totalAdditions = liveFiles.reduce((sum, f) => sum + f.additions, 0)
   const totalDeletions = liveFiles.reduce((sum, f) => sum + f.deletions, 0)
-  const { isViewed, toggle } = useViewed(rev)
+  const { isViewed, toggle } = useViewed(repo ?? `patch:${patch ?? ''}`, rev)
   const viewedCount = paths.filter((p) => isViewed(p)).length
   const {
     comments,

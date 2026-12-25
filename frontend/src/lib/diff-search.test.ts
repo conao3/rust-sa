@@ -41,6 +41,23 @@ describe('buildDiffSearchHits', () => {
     ])
   })
 
+  it('matches changed lines that look like file headers', () => {
+    const hits = buildDiffSearchHits(
+      [{ path: 'a.sql' }],
+      new Map([
+        [
+          'a.sql',
+          'diff --git a/a.sql b/a.sql\n--- a/a.sql\n+++ b/a.sql\n@@ -1 +1 @@\n--- sql note\n+++ sql note',
+        ],
+      ]),
+      'sql',
+    )
+    expect(hits.map((h) => [h.rowIndex, h.text])).toEqual([
+      [4, '-- sql note'],
+      [5, '++ sql note'],
+    ])
+  })
+
   it('returns no hits for blank queries', () => {
     expect(buildDiffSearchHits([{ path: 'a' }], new Map([['a', '+a']]), '  ')).toEqual([])
   })

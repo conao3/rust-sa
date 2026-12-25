@@ -1,6 +1,6 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["src/router.tsx", "src/routes/**/*.tsx"],
+  "entry": ["src/routes/**/*.tsx"],
   "project": ["src/**/*.{ts,tsx}", "!src/routeTree.gen.ts", "!src/graphql/generated/**"],
   "ignoreDependencies": [
     "@tanstack/react-devtools",

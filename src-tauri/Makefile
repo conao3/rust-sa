@@ -16,8 +16,8 @@ build:
 
 .PHONY: check
 check:
-	cargo check
-	cargo clippy -- -D warnings
+	cargo fmt --check
+	cargo clippy --locked --all-targets -- -D warnings
 
 .PHONY: fmt
 fmt:
@@ -26,4 +26,4 @@ fmt:
 .PHONY: clean
 clean:
 	cargo clean
-	rm -rf ../dist
+	rm -rf dist

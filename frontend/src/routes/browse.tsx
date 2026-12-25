@@ -8,7 +8,7 @@ import { GitHubLink } from '#/components/github-link'
 import { RefreshButton } from '#/components/ui/refresh-button'
 import { ResizeHandle } from '#/components/ui/resize-handle'
 import { RecordRecentDocument, TreeDocument } from '#/graphql/generated/graphql'
-import { fetchBlob } from '#/lib/blob-cache'
+import { clearBlobCache, fetchBlob } from '#/lib/blob-cache'
 import { highlightCode } from '#/lib/highlight'
 import { usePreference, useRootAttribute } from '#/lib/preference'
 import { useThemePreference } from '#/lib/server-preference'
@@ -65,6 +65,7 @@ function BrowsePage() {
     setManualRefreshing(true)
     try {
       await refetch()
+      clearBlobCache()
       setBlobRefreshKey((k) => k + 1)
     } finally {
       setManualRefreshing(false)

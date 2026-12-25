@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use clap::error::ErrorKind;
@@ -253,7 +254,11 @@ fn parse_port(value: &str) -> Result<u16, String> {
 }
 
 pub fn emit(global: &GlobalArgs, value: &Value) {
-    print!("{}", render(global.output, value));
+    // A reader such as `head` may close the pipe early, which is not an error.
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout
+        .write_all(render(global.output, value).as_bytes())
+        .and_then(|()| stdout.flush());
 }
 
 pub fn render(format: OutputFormat, value: &Value) -> String {
