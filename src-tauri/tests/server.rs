@@ -61,13 +61,17 @@ fn port_of(url: &str) -> u16 {
 }
 
 fn request(port: u16, head: &str, body: &str) -> String {
+    request_as(&format!("127.0.0.1:{port}"), port, head, body)
+}
+
+fn request_as(host: &str, port: u16, head: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     write!(
         stream,
-        "{head}\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "{head}\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -151,6 +155,26 @@ fn cross_site_graphql_requests_are_rejected() {
     let dev = "\r\nSec-Fetch-Site: cross-site\r\nOrigin: https://sa.localhost";
     assert!(graphql(port, dev, "{ health }").starts_with("HTTP/1.1 200"));
     assert!(graphql(port, "", "{ health }").starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn api_requests_for_a_foreign_host_are_rejected() {
+    let home = TempDir::new("host");
+    let (_server, port) = start_server(&home.0);
+    for path in [
+        "/api/graphql?query={health}",
+        "/api/diff",
+        "/api/blob",
+        "/api/events",
+    ] {
+        let head = format!("GET {path} HTTP/1.1");
+        let foreign = request_as(&format!("evil.example:{port}"), port, &head, "");
+        assert!(foreign.starts_with("HTTP/1.1 403"), "{path}: {foreign}");
+        for host in [format!("localhost:{port}"), "sa-api.localhost".into()] {
+            let local = request_as(&host, port, &head, "");
+            assert!(!local.starts_with("HTTP/1.1 403"), "{path}: {local}");
+        }
+    }
 }
 
 #[test]

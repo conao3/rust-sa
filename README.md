@@ -237,8 +237,10 @@ GET  /api/blob         ?rev=&path=&repo=         text/plain, gzip
 GET  /api/events       ?repo=                     SSE; per-repo, gitignore-aware
 ```
 
-The server listens on 127.0.0.1 only. `/api/graphql` rejects requests that a
-browser marks as cross-site, except from the `sa.localhost` dev frontend.
+The server listens on 127.0.0.1 only. `/api/*` rejects requests whose `Host` is
+not `127.0.0.1`, `localhost`, a `*.localhost` name, or the host of
+`PORTLESS_URL`. `/api/graphql` also rejects requests that a browser marks as
+cross-site, except from the `sa.localhost` dev frontend.
 
 `?repo=<absolute-path>` is required on every URL that touches a
 repository. There is no implicit default. When specified, `path` is a literal
@@ -334,6 +336,8 @@ nix fmt       # treefmt (rustfmt + prettier + nixfmt)
   global excludes via `core.excludesFile`). Directory-level notify
   events are skipped to suppress spurious refreshes when generated
   files inside ignored directories churn.
+- The watcher also reports commits, branch updates and staging. It compares HEAD,
+  the refs and the staged content, so an index refresh alone reports nothing.
 - Watcher events are coalesced into 2 s windows and the frontend additionally
   debounces SSE (1.5 s) plus compares the file-list signature before
   flipping any `live` UI, so background dev servers (e.g. Next.js

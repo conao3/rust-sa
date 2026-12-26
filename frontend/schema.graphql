@@ -23,6 +23,10 @@ type DirListing {
 
 type FileEntry {
 	path: String!
+	"""
+	Path on the old side of a renamed or copied file.
+	"""
+	oldPath: String
 	status: String!
 	additions: Int!
 	deletions: Int!

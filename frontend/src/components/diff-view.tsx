@@ -37,6 +37,7 @@ interface SelectedLineRange {
 
 interface DiffViewFile {
   path: string
+  oldPath?: string | null
   status?: string
   additions?: number
   deletions?: number
@@ -61,7 +62,6 @@ export interface DiffViewProps {
   files: DiffViewFile[]
   repo: string
   patch?: string
-  initialPatches?: Record<string, string>
   layout?: 'unified' | 'split'
   theme?: 'light' | 'dark'
   className?: string
@@ -94,7 +94,6 @@ export function DiffView({
   files,
   repo,
   patch,
-  initialPatches,
   layout = 'unified',
   theme = 'light',
   className,
@@ -242,9 +241,10 @@ export function DiffView({
         <FileBlock
           key={f.path}
           initiallyMounted={index < INITIAL_PATCH_FILE_LIMIT}
-          loadDeferredPatch={loadAllPatches}
+          loadDeferredPatch={loadAllPatches || searchQuery !== ''}
           rev={rev}
           path={f.path}
+          oldPath={f.oldPath}
           status={f.status}
           repo={repo}
           patch={patch}
@@ -253,7 +253,6 @@ export function DiffView({
           visibleLines={f.visibleLines}
           visibleLinesSplit={f.visibleLinesSplit}
           refreshKey={refreshKey}
-          initialPatch={initialPatches?.[f.path]}
           layout={layout}
           theme={theme}
           comments={comments?.filter((c) => c.path === f.path)}
@@ -363,6 +362,7 @@ interface FileBlockProps {
   loadDeferredPatch: boolean
   rev: string
   path: string
+  oldPath?: string | null
   status?: string
   repo: string
   patch?: string
@@ -371,7 +371,6 @@ interface FileBlockProps {
   visibleLines?: number
   visibleLinesSplit?: number
   refreshKey: number
-  initialPatch?: string
   layout: 'unified' | 'split'
   theme: 'light' | 'dark'
   comments?: Comment[]
@@ -397,6 +396,7 @@ function FileBlock({
   loadDeferredPatch,
   rev,
   path,
+  oldPath,
   status,
   repo,
   patch: patchId,
@@ -405,7 +405,6 @@ function FileBlock({
   visibleLines,
   visibleLinesSplit,
   refreshKey,
-  initialPatch,
   layout,
   theme,
   comments = EMPTY_COMMENTS,
@@ -426,24 +425,24 @@ function FileBlock({
     repo,
     refreshKey,
     path,
-    initialPatch,
+    oldPath,
     ignoreWhitespace,
     patchId,
     loadPatch,
   )
-  const blobs = useFileBlobs(rev, repo, path, refreshKey, patchId, loadPatch)
+  const blobs = useFileBlobs(rev, repo, path, oldPath, refreshKey, patchId, loadPatch)
   const fileDiff = useMemo<FileDiffMetadata | undefined>(() => {
     if (!patch || !blobs.available || blobs.error) return undefined
     try {
       return processFile(patch, {
         isGitDiff: true,
-        oldFile: { name: path, contents: blobs.oldText ?? '' },
+        oldFile: { name: oldPath ?? path, contents: blobs.oldText ?? '' },
         newFile: { name: path, contents: blobs.newText ?? '' },
       })
     } catch {
       return undefined
     }
-  }, [patch, blobs.available, blobs.error, blobs.oldText, blobs.newText, path])
+  }, [patch, blobs.available, blobs.error, blobs.oldText, blobs.newText, path, oldPath])
   // visibleLines / visibleLinesSplit come from the backend's parse of the
   // unified diff and match pierre/diffs' row count for each mode to within
   // ±1. The active layout decides which one we reserve against. Fall back to

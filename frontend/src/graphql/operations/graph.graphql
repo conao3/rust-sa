@@ -13,6 +13,7 @@ query Commits($limit: Int, $skip: Int, $repo: String!) {
 query PreviewFiles($rev: String!, $repo: String!) {
   files(rev: $rev, repo: $repo) {
     path
+    oldPath
     status
     additions
     deletions

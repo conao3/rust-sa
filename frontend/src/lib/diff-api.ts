@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { getApiOrigin } from '#/lib/api-origin'
 import { isTauri } from '#/lib/apollo'
+import { createPatchBatch } from '#/lib/patch-batch'
 
 export interface DiffState {
   patch: string
@@ -8,7 +9,7 @@ export interface DiffState {
   error: Error | null
 }
 
-async function fetchDiff(
+async function requestDiff(
   rev: string,
   repo: string,
   path?: string,
@@ -33,6 +34,25 @@ async function fetchDiff(
   const r = await fetch(url)
   if (!r.ok) throw new Error(`${r.status} ${await r.text()}`)
   return r.text()
+}
+
+const batches = new Map<string, ReturnType<typeof createPatchBatch>>()
+
+function fetchDiff(
+  rev: string,
+  repo: string,
+  path: string,
+  oldPath?: string | null,
+  w?: boolean,
+  patch?: string,
+): Promise<string> {
+  const key = JSON.stringify([rev, repo, w, patch])
+  let load = batches.get(key)
+  if (!load) {
+    load = createPatchBatch((single) => requestDiff(rev, repo, single, w, patch))
+    batches.set(key, load)
+  }
+  return load(path, oldPath)
 }
 
 interface RevPair {
@@ -94,7 +114,8 @@ export interface FileBlobsState {
 export function useFileBlobs(
   rev: string,
   repo: string,
-  path: string | undefined,
+  path: string,
+  oldPath: string | null | undefined,
   refreshKey: number = 0,
   patch?: string,
   enabled = true,
@@ -112,8 +133,8 @@ export function useFileBlobs(
       setState((s) => ({ ...s, loading: false, error: null }))
       return
     }
-    const pair = path && !patch ? resolveRevPair(rev) : null
-    if (!pair || !path) {
+    const pair = patch ? null : resolveRevPair(rev)
+    if (!pair) {
       setState({
         oldText: null,
         newText: null,
@@ -125,7 +146,7 @@ export function useFileBlobs(
     }
     let cancelled = false
     setState((s) => ({ ...s, loading: true, error: null }))
-    Promise.all([fetchBlob(pair.base, repo, path), fetchBlob(pair.head, repo, path)])
+    Promise.all([fetchBlob(pair.base, repo, oldPath ?? path), fetchBlob(pair.head, repo, path)])
       .then(([oldText, newText]) => {
         if (cancelled) return
         setState({
@@ -149,7 +170,7 @@ export function useFileBlobs(
     return () => {
       cancelled = true
     }
-  }, [rev, repo, refreshKey, path, patch, enabled])
+  }, [rev, repo, refreshKey, path, oldPath, patch, enabled])
 
   return state
 }
@@ -157,32 +178,23 @@ export function useFileBlobs(
 export function useDiff(
   rev: string,
   repo: string,
-  refreshKey: number = 0,
-  path?: string,
-  initial?: string,
+  refreshKey: number,
+  path: string,
+  oldPath?: string | null,
   w?: boolean,
   patch?: string,
   enabled = true,
 ): DiffState {
-  const [state, setState] = useState<DiffState>(() =>
-    initial !== undefined
-      ? { patch: initial, loading: false, error: null }
-      : { patch: '', loading: true, error: null },
-  )
-  const skipNextFetch = useRef(initial !== undefined && refreshKey === 0)
+  const [state, setState] = useState<DiffState>({ patch: '', loading: true, error: null })
 
   useEffect(() => {
     if (!enabled) {
       setState((s) => ({ ...s, loading: false, error: null }))
       return
     }
-    if (skipNextFetch.current) {
-      skipNextFetch.current = false
-      return
-    }
     let cancelled = false
     setState((s) => ({ ...s, loading: true, error: null }))
-    fetchDiff(rev, repo, path, w, patch)
+    fetchDiff(rev, repo, path, oldPath, w, patch)
       .then((text) => {
         if (cancelled) return
         setState({ patch: text, loading: false, error: null })
@@ -198,7 +210,7 @@ export function useDiff(
     return () => {
       cancelled = true
     }
-  }, [rev, repo, refreshKey, path, w, patch, enabled])
+  }, [rev, repo, refreshKey, path, oldPath, w, patch, enabled])
 
   return state
 }

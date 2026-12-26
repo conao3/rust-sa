@@ -15,11 +15,14 @@ use axum::{
 use futures::stream::Stream;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
-use notify::{event::CreateKind, Event as FsEvent, EventKind, RecursiveMode, Watcher};
+use notify::{
+    event::CreateKind, Config, Event as FsEvent, EventKind, EventKindMask, RecommendedWatcher,
+    RecursiveMode, Watcher,
+};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -55,6 +58,8 @@ struct Commit {
 #[derive(SimpleObject)]
 struct FileEntry {
     path: String,
+    /// Path on the old side of a renamed or copied file.
+    old_path: Option<String>,
     status: String,
     additions: i32,
     deletions: i32,
@@ -71,6 +76,7 @@ struct FileEntry {
 #[derive(Clone)]
 struct PatchEntry {
     path: String,
+    old_path: Option<String>,
     status: String,
     additions: i32,
     deletions: i32,
@@ -239,7 +245,7 @@ fn save_recents(recents: &[RecentEntry]) -> std::io::Result<()> {
 async fn comment_path(repo: &str, rev: &str, ignore_ws: bool) -> async_graphql::Result<PathBuf> {
     let repo_path = std::fs::canonicalize(repo).unwrap_or_else(|_| PathBuf::from(repo));
     let repo_key = hash_hex(repo_path.to_string_lossy().as_bytes());
-    let diff_key = hash_diff(&repo_path, rev, ignore_ws)
+    let diff_key = hash_diff(&top_level(repo_path), rev, ignore_ws)
         .await
         .map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
     Ok(comments_dir()
@@ -432,9 +438,9 @@ impl Query {
         let plan = diff_plan_for_rev(&cwd, &rev, w.unwrap_or(false))
             .await
             .map_err(|e| async_graphql::Error::new(backend_error_text(e)))?;
-        let numstat_args = plan.git_args(&["--numstat", "-z"], None);
-        let status_args = plan.git_args(&["--name-status", "-z"], None);
-        let diff_args = plan.git_args(&["--patch"], None);
+        let numstat_args = plan.git_args(&["--numstat", "-z"], &[]);
+        let status_args = plan.git_args(&["--name-status", "-z"], &[]);
+        let diff_args = plan.git_args(&["--patch"], &[]);
         let (numstat, name_status, visible) = tokio::join!(
             tokio::process::Command::new("git")
                 .current_dir(&cwd)
@@ -481,6 +487,7 @@ impl Query {
                 path.into(),
                 FileEntry {
                     path: path.into(),
+                    old_path: None,
                     status: "modified".into(),
                     additions,
                     deletions,
@@ -489,7 +496,7 @@ impl Query {
                 },
             );
         }
-        for (path, status) in parse_name_status(&name_status.stdout) {
+        for (path, status, old_path) in parse_name_status(&name_status.stdout) {
             // `--name-status -w` still reports files whose only changes are
             // whitespace, while `--numstat -w` and the patch omit them.
             if w.unwrap_or(false) && !entries.contains_key(path) {
@@ -501,9 +508,13 @@ impl Query {
                 .unwrap_or((0, 0));
             entries
                 .entry(path.into())
-                .and_modify(|entry| entry.status = status.into())
+                .and_modify(|entry| {
+                    entry.status = status.into();
+                    entry.old_path = old_path.map(str::to_owned);
+                })
                 .or_insert_with(|| FileEntry {
                     path: path.into(),
+                    old_path: old_path.map(str::to_owned),
                     status: status.into(),
                     additions: 0,
                     deletions: 0,
@@ -520,6 +531,7 @@ impl Query {
                 file.path.clone(),
                 FileEntry {
                     path: file.path,
+                    old_path: None,
                     status: "untracked".into(),
                     additions: file.additions,
                     deletions: 0,
@@ -935,6 +947,41 @@ fn is_untrusted_cross_site(headers: &HeaderMap) -> bool {
         && !header("origin").is_some_and(|origin| DEV_ORIGINS.contains(&origin))
 }
 
+/// A web page can point its own host name at 127.0.0.1 (DNS rebinding) and is
+/// then same-origin with this server, so only accept names that always mean
+/// this machine. `PORTLESS_URL` names the proxy of a dev session.
+fn is_local_host(host: &str, portless_url: Option<&str>) -> bool {
+    let name = |authority: &str| {
+        let name = match authority.rsplit_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => authority,
+        };
+        name.to_ascii_lowercase()
+    };
+    let host = name(host);
+    host == "127.0.0.1"
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || portless_url
+            .and_then(|url| url.parse::<Uri>().ok())
+            .and_then(|url| url.authority().map(|authority| name(authority.as_str())))
+            .is_some_and(|allowed| allowed == host)
+}
+
+async fn reject_foreign_host(req: Request, next: Next) -> Response {
+    // Browsers always send Host.
+    if let Some(host) = req.headers().get(header::HOST) {
+        let portless_url = std::env::var("PORTLESS_URL").ok();
+        if !host
+            .to_str()
+            .is_ok_and(|host| is_local_host(host, portless_url.as_deref()))
+        {
+            return (StatusCode::FORBIDDEN, "unknown host rejected").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 async fn reject_cross_site(req: Request, next: Next) -> Response {
     if is_untrusted_cross_site(req.headers()) {
         return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
@@ -974,7 +1021,7 @@ struct DiffPlan {
 }
 
 impl DiffPlan {
-    fn git_args(&self, format: &[&str], path: Option<&str>) -> Vec<String> {
+    fn git_args(&self, format: &[&str], paths: &[&str]) -> Vec<String> {
         let mut args: Vec<String> = [
             "--literal-pathspecs",
             "-c",
@@ -991,10 +1038,13 @@ impl DiffPlan {
         .into_iter()
         .map(str::to_owned)
         .collect();
+        if self.subcmd == "show" {
+            args.push("--no-show-signature".into());
+        }
         args.extend(format.iter().map(|s| (*s).to_owned()));
         args.extend(self.args.iter().cloned());
         args.push("--".into());
-        args.extend(path.map(str::to_owned));
+        args.extend(paths.iter().map(|path| (*path).to_owned()));
         args
     }
 }
@@ -1156,55 +1206,60 @@ enum HunkLine {
 
 /// Lines still owed to the current hunk according to its `@@` header. Text
 /// after the last hunk, such as the `-- ` signature of `git format-patch`, is
-/// not part of the diff.
+/// not part of the diff. A combined diff has one old range and one marker
+/// column per parent; `old` is then the sum over all parents.
 #[derive(Default)]
 struct HunkCursor {
     old: u64,
     new: u64,
+    parents: usize,
 }
 
 impl HunkCursor {
     fn from_header(line: &str) -> Self {
+        let parents = line.bytes().take_while(|&b| b == b'@').count().max(2) - 1;
         let count = |sign: char| {
-            let range = line
+            let mut ranges = line
                 .split_whitespace()
                 .skip(1)
-                .find_map(|part| part.strip_prefix(sign))?;
-            match range.split_once(',') {
-                Some((_, count)) => count.parse().ok(),
-                None => Some(1),
-            }
+                .take(parents + 1)
+                .filter_map(|part| part.strip_prefix(sign))
+                .map(|range| match range.split_once(',') {
+                    Some((_, count)) => count.parse::<u64>().ok(),
+                    None => Some(1),
+                })
+                .peekable();
+            ranges.peek()?;
+            ranges.try_fold(0u64, |sum, count| Some(sum.saturating_add(count?)))
         };
-        match (count('-'), count('+')) {
-            (Some(old), Some(new)) => Self { old, new },
-            _ => Self {
-                old: u64::MAX,
-                new: u64::MAX,
-            },
-        }
+        let (old, new) = count('-').zip(count('+')).unwrap_or((u64::MAX, u64::MAX));
+        Self { old, new, parents }
     }
 
     fn advance(&mut self, line: &str) -> Option<HunkLine> {
         if self.old == 0 && self.new == 0 {
             return None;
         }
-        match line.as_bytes().first() {
-            Some(b'+') => {
-                self.new = self.new.saturating_sub(1);
-                Some(HunkLine::Addition)
-            }
-            Some(b'-') => {
-                self.old = self.old.saturating_sub(1);
-                Some(HunkLine::Deletion)
-            }
-            // Some tools strip the trailing space of an empty context line.
-            Some(b' ') | None => {
-                self.old = self.old.saturating_sub(1);
-                self.new = self.new.saturating_sub(1);
-                Some(HunkLine::Context)
-            }
-            _ => None,
+        let markers = line.as_bytes();
+        let markers = &markers[..markers.len().min(self.parents)];
+        // Some tools strip the trailing space of an empty context line.
+        if !markers.iter().all(|b| matches!(b, b' ' | b'+' | b'-')) {
+            return None;
         }
+        let in_parents = |marker| markers.iter().filter(|&&b| b == marker).count() as u64;
+        let deletions = in_parents(b'-');
+        if deletions > 0 {
+            self.old = self.old.saturating_sub(deletions);
+            return Some(HunkLine::Deletion);
+        }
+        let additions = in_parents(b'+');
+        self.old = self.old.saturating_sub(self.parents as u64 - additions);
+        self.new = self.new.saturating_sub(1);
+        Some(if additions > 0 {
+            HunkLine::Addition
+        } else {
+            HunkLine::Context
+        })
     }
 }
 
@@ -1242,10 +1297,18 @@ impl VisibleLineCounter {
     }
 
     fn ingest(&mut self, line: &str) {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+        let header = if let Some(rest) = line.strip_prefix("diff --git ") {
+            Some(parse_diff_git_new_path(rest))
+        } else {
+            // Conflicted files have a combined diff.
+            line.strip_prefix("diff --cc ")
+                .or_else(|| line.strip_prefix("diff --combined "))
+                .map(parse_git_path)
+        };
+        if let Some(path) = header {
             self.flush_group();
             self.commit();
-            self.current_path = parse_diff_git_new_path(rest);
+            self.current_path = path;
             self.unified_body = 0;
             self.split_body = 0;
             self.hunks = 0;
@@ -1377,7 +1440,7 @@ async fn hash_diff(repo: &Path, rev: &str, ignore_ws: bool) -> Result<String, Ba
         return Ok(FnvHasher::new().finish_hex());
     }
     let plan = diff_plan_for_rev(repo, rev, ignore_ws).await?;
-    let args = plan.git_args(&["--patch"], None);
+    let args = plan.git_args(&["--patch"], &[]);
     let mut child = tokio::process::Command::new("git")
         .current_dir(repo)
         .args(&args)
@@ -1462,7 +1525,8 @@ fn parse_numstat(bytes: &[u8]) -> Vec<(&str, i32, i32)> {
     entries
 }
 
-fn parse_name_status(bytes: &[u8]) -> Vec<(&str, &'static str)> {
+/// Path, status, and the old path of a rename or copy.
+fn parse_name_status(bytes: &[u8]) -> Vec<(&str, &'static str, Option<&str>)> {
     let mut records = bytes.split(|&b| b == 0);
     let mut entries = Vec::new();
     while let Some(code) = records.next().and_then(|s| s.first()) {
@@ -1476,12 +1540,14 @@ fn parse_name_status(bytes: &[u8]) -> Vec<(&str, &'static str)> {
         let Some(mut path) = records.next() else {
             break;
         };
+        let mut old_path = None;
         if matches!(code, b'R' | b'C') {
             let Some(new) = records.next() else { break };
+            old_path = std::str::from_utf8(path).ok();
             path = new;
         }
         if let Ok(path) = std::str::from_utf8(path) {
-            entries.push((path, status));
+            entries.push((path, status, old_path));
         }
     }
     entries
@@ -1586,7 +1652,29 @@ fn repository_path(repo: &str) -> Result<PathBuf, BackendError> {
             "repo must be an absolute path".into(),
         ));
     }
-    Ok(path)
+    Ok(top_level(path))
+}
+
+/// Git reports some paths relative to the current directory, so run it in the
+/// top level of the work tree. This runs on every request and therefore looks
+/// for `.git` itself. A path outside a work tree, such as a bare repository,
+/// is returned as is.
+fn top_level(path: PathBuf) -> PathBuf {
+    if path.join(".git").exists() {
+        return path;
+    }
+    let Ok(real) = path.canonicalize() else {
+        return path;
+    };
+    for dir in real.ancestors() {
+        if dir.join(".git").exists() {
+            return dir.to_owned();
+        }
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            break;
+        }
+    }
+    path
 }
 
 fn validate_revision(rev: &str) -> Result<(), BackendError> {
@@ -1779,6 +1867,14 @@ fn render_untracked_diff(path: &str, bytes: &[u8], mode: &str) -> Vec<u8> {
     out
 }
 
+/// True when the first file of a patch is reported as new.
+fn adds_file(patch: &[u8]) -> bool {
+    patch
+        .split(|&b| b == b'\n')
+        .nth(1)
+        .is_some_and(|line| line.starts_with(b"new file mode "))
+}
+
 pub async fn diff_text(
     rev: &str,
     repo: &str,
@@ -1794,18 +1890,30 @@ pub async fn diff_text(
         return Ok(Vec::new());
     }
     let plan = diff_plan_for_rev(&repo, rev, ignore_ws).await?;
-    let args = plan.git_args(&["--patch"], path);
-    let output = tokio::process::Command::new("git")
-        .current_dir(&repo)
-        .args(&args)
-        .output()
-        .await
-        .map_err(|e| BackendError::Internal(format!("git failed: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BackendError::BadRequest(format!("git {rev}: {stderr}")));
+    let run = async |format: &[&str], paths: &[&str]| {
+        let output = tokio::process::Command::new("git")
+            .current_dir(&repo)
+            .args(plan.git_args(format, paths))
+            .output()
+            .await
+            .map_err(|e| BackendError::Internal(format!("git failed: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(BackendError::BadRequest(format!("git {rev}: {stderr}")));
+        }
+        Ok(output.stdout)
+    };
+    let mut stdout = run(&["--patch"], path.as_slice()).await?;
+    if let Some(path) = path.filter(|_| adds_file(&stdout)) {
+        // Git pairs a rename only when it sees both paths.
+        let renames = run(&["--name-status", "-z", "--diff-filter=R"], &[]).await?;
+        let old_path = parse_name_status(&renames)
+            .into_iter()
+            .find_map(|(new, _, old)| old.filter(|_| new == path));
+        if let Some(old_path) = old_path {
+            stdout = run(&["--patch"], &[old_path, path]).await?;
+        }
     }
-    let mut stdout = output.stdout;
     if plan.include_untracked {
         for file in untracked_files(&repo, path).await? {
             stdout.extend_from_slice(&file.diff);
@@ -1909,6 +2017,7 @@ fn files_from_patch(id: &str) -> Result<Vec<FileEntry>, String> {
                 .unwrap_or((0, 0));
             FileEntry {
                 path: entry.path,
+                old_path: entry.old_path,
                 status: entry.status,
                 additions: entry.additions,
                 deletions: entry.deletions,
@@ -1937,6 +2046,7 @@ fn patch_entries(diff: &[u8]) -> Vec<PatchEntry> {
             }
             current = Some(PatchEntry {
                 path: parse_diff_git_new_path(rest).unwrap_or_default(),
+                old_path: None,
                 status: "modified".into(),
                 additions: 0,
                 deletions: 0,
@@ -1956,6 +2066,12 @@ fn patch_entries(diff: &[u8]) -> Vec<PatchEntry> {
             } else {
                 if let Some(path) = patch_metadata_path(line) {
                     entry.path = path.unwrap_or_default();
+                }
+                if let Some(path) = line
+                    .strip_prefix("rename from ")
+                    .or_else(|| line.strip_prefix("copy from "))
+                {
+                    entry.old_path = parse_git_path(path);
                 }
                 if line.starts_with("new file mode ") {
                     entry.status = "added".into();
@@ -2045,8 +2161,11 @@ fn ensure_watcher(repo: PathBuf) -> broadcast::Sender<String> {
         return tx.clone();
     }
     let (tx, _) = broadcast::channel::<String>(32);
-    spawn_watcher(tx.clone(), repo.clone());
-    map.insert(repo, tx.clone());
+    // Without a watcher the caller holds the only sender, so its event stream
+    // ends and the browser reconnects, which tries again.
+    if spawn_watcher(tx.clone(), repo.clone(), WATCH_WINDOW) {
+        map.insert(repo, tx.clone());
+    }
     tx
 }
 
@@ -2100,6 +2219,7 @@ fn build_router(schema: AppSchema) -> Router {
         .route("/api/diff", get(diff_handler))
         .route("/api/blob", get(blob_handler))
         .route("/api/events", get(events_handler))
+        .route_layer(from_fn(reject_foreign_host))
         .fallback(static_handler)
         .layer(Extension(schema))
         .layer(CompressionLayer::new().gzip(true))
@@ -2118,6 +2238,24 @@ struct RepoIgnore {
     /// Sorted from shallowest to deepest, so deeper rules override shallower ones.
     rules: Vec<(PathBuf, Gitignore)>,
     global: Gitignore,
+}
+
+/// Ignore rules shared by the notify callback and the emit loop.
+struct WatchRules {
+    ignore: RepoIgnore,
+    /// Files already found to be ignored. Their events cost one lookup and are
+    /// not charged to `WATCH_RELEVANCE_BUDGET`, so a busy log file cannot hide
+    /// edits to other files.
+    ignored: HashSet<PathBuf>,
+}
+
+impl WatchRules {
+    fn load(repo: &Path) -> Self {
+        Self {
+            ignore: RepoIgnore::load(repo),
+            ignored: HashSet::new(),
+        }
+    }
 }
 
 impl RepoIgnore {
@@ -2222,15 +2360,88 @@ const WATCH_WINDOW: Duration = Duration::from_secs(2);
 /// log it. This is the guard against the "sa pegs 240% CPU for hours" runaway.
 const WATCH_FLOOD: u64 = 4000;
 
-/// Past this many events in a window we stop doing per-event gitignore work and
-/// let the flood guard handle it. Keeps the notify reader callback O(1) under a
-/// storm so a single hot file can't burn a core on relevance checks.
+/// Past this many gitignore checks in a window we stop doing them and report a
+/// change without knowing whether one is relevant. Keeps the notify reader
+/// callback O(1) under a storm so it can't burn a core on relevance checks, and
+/// never loses an edit; the frontend ignores a report that changes nothing.
 const WATCH_RELEVANCE_BUDGET: u64 = 64;
 
-fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
-    // Shared, read-only ignore rules. `Gitignore` is Send + Sync so both the
-    // notify reader thread and our emit loop can consult it.
-    let ignore = Arc::new(RepoIgnore::load(&root));
+/// Bound on the memory for `WatchRules::ignored`.
+const WATCH_IGNORED_MAX: usize = 4096;
+
+/// Access events are left out: Git and the backend read the files they compare,
+/// so every review would report a change and refresh itself again.
+fn new_watcher(
+    handler: impl FnMut(notify::Result<FsEvent>) + Send + 'static,
+) -> notify::Result<RecommendedWatcher> {
+    RecommendedWatcher::new(
+        handler,
+        Config::default().with_event_kinds(EventKindMask::CORE),
+    )
+}
+
+/// Watch the files that `git_state` depends on. Works for linked worktrees,
+/// whose HEAD and index live apart from the shared refs.
+fn watch_git_dir(repo: &Path, dirty: Arc<AtomicBool>) -> Option<RecommendedWatcher> {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--absolute-git-dir", "--git-common-dir"])
+        .output()
+        .ok()?;
+    let output = String::from_utf8(output.stdout).ok()?;
+    let mut lines = output.lines();
+    let git_dir = PathBuf::from(lines.next()?);
+    let common_dir = repo.join(lines.next()?).canonicalize().ok()?;
+    let mut watcher = new_watcher(move |_| dirty.store(true, Ordering::Relaxed))
+        .inspect_err(|e| eprintln!("failed to create git watcher for {}: {e}", repo.display()))
+        .ok()?;
+    let mut targets = vec![
+        (git_dir.clone(), RecursiveMode::NonRecursive),
+        (common_dir.join("refs"), RecursiveMode::Recursive),
+    ];
+    if common_dir != git_dir {
+        targets.push((common_dir.clone(), RecursiveMode::NonRecursive));
+    }
+    let reftable = common_dir.join("reftable");
+    if reftable.is_dir() {
+        targets.push((reftable, RecursiveMode::NonRecursive));
+    }
+    for (path, mode) in targets {
+        if let Err(e) = watcher.watch(&path, mode) {
+            eprintln!("watch failed for {}: {e}", path.display());
+        }
+    }
+    Some(watcher)
+}
+
+/// Fingerprint of HEAD, the refs and the staged content. Git also rewrites the
+/// index only to refresh its stat cache, even for our own `git diff`. That
+/// leaves the fingerprint as it was, so it does not count as a change.
+fn git_state(repo: &Path) -> u64 {
+    let mut hasher = FnvHasher::new();
+    for args in [
+        &["rev-parse", "--verify", "--quiet", "HEAD"][..],
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+        &["ls-files", "--stage", "-z"],
+    ] {
+        if let Ok(output) = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+        {
+            hasher.update(&output.stdout);
+        }
+        hasher.update(b"\0");
+    }
+    hasher.finish()
+}
+
+/// Returns false when the watcher cannot be created.
+fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf, window: Duration) -> bool {
+    // Consulted by the notify reader thread, replaced by our emit loop.
+    let rules = Arc::new(Mutex::new(WatchRules::load(&root)));
+    // Set by the reader thread when a `.gitignore` changes.
+    let rules_dirty = Arc::new(AtomicBool::new(false));
     // Set by the reader thread when a relevant change is seen; drained once per
     // window by the emit loop. A flood of events collapses to a single store.
     let dirty = Arc::new(AtomicBool::new(false));
@@ -2243,12 +2454,17 @@ fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
     // (only dir-create events), processed off the hot path in the emit loop.
     let (newdir_tx, newdir_rx) = std::sync::mpsc::channel::<PathBuf>();
 
-    let cb_ignore = ignore.clone();
+    // Gitignore checks in the current window.
+    let checks = Arc::new(AtomicU64::new(0));
+
+    let cb_rules = rules.clone();
+    let cb_rules_dirty = rules_dirty.clone();
+    let cb_checks = checks.clone();
     let cb_dirty = dirty.clone();
     let cb_count = event_count.clone();
     let cb_sample = sample.clone();
 
-    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<FsEvent>| {
+    let mut watcher = match new_watcher(move |res| {
         let Ok(event) = res else { return };
         let n = cb_count.fetch_add(1, Ordering::Relaxed);
 
@@ -2258,10 +2474,18 @@ fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
             }
         }
 
-        // Once we've decided to emit this window, or we've already spent the
-        // relevance budget, every further event is a single atomic add above
-        // plus this load: no syscalls, no allocation, no gitignore matching.
-        if cb_dirty.load(Ordering::Relaxed) || n >= WATCH_RELEVANCE_BUDGET {
+        if event
+            .paths
+            .iter()
+            .any(|p| p.file_name().is_some_and(|name| name == ".gitignore"))
+        {
+            cb_rules_dirty.store(true, Ordering::Relaxed);
+        }
+
+        // Once we've decided to emit this window, every further event is a
+        // few comparisons above plus this load: no syscalls, no allocation, no
+        // gitignore matching.
+        if cb_dirty.load(Ordering::Relaxed) {
             return;
         }
 
@@ -2271,22 +2495,35 @@ fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
             }
         }
 
-        if event
-            .paths
-            .iter()
-            .any(|p| is_relevant_change(&cb_ignore, p))
-        {
-            cb_dirty.store(true, Ordering::Relaxed);
+        let mut rules = cb_rules.lock().unwrap();
+        for path in &event.paths {
+            if rules.ignored.contains(path) {
+                continue;
+            }
+            if cb_checks.fetch_add(1, Ordering::Relaxed) >= WATCH_RELEVANCE_BUDGET
+                || is_relevant_change(&rules.ignore, path)
+            {
+                cb_dirty.store(true, Ordering::Relaxed);
+                return;
+            }
+            if !path.is_dir() && rules.ignored.len() < WATCH_IGNORED_MAX {
+                rules.ignored.insert(path.clone());
+            }
         }
     }) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("failed to create watcher for {}: {e}", root.display());
-            return;
+            return false;
         }
     };
 
     std::thread::spawn(move || {
+        let mut state = git_state(&root);
+        // Starts dirty to notice a change made before the watch was in place.
+        let git_dirty = Arc::new(AtomicBool::new(true));
+        let _git_watcher = watch_git_dir(&root, git_dirty.clone());
+
         let dirs = unignored_dirs(&root);
         eprintln!("watching {} ({} dirs)", root.display(), dirs.len());
         for dir in &dirs {
@@ -2296,11 +2533,20 @@ fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
         }
 
         loop {
-            std::thread::sleep(WATCH_WINDOW);
+            std::thread::sleep(window);
+
+            if rules_dirty.swap(false, Ordering::Relaxed) {
+                let next = WatchRules::load(&root);
+                *rules.lock().unwrap() = next;
+                // Directories that are no longer ignored need a watch.
+                for dir in unignored_dirs(&root) {
+                    let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+                }
+            }
 
             // Extend watches onto directories created since the last window.
             while let Ok(p) = newdir_rx.try_recv() {
-                if p.is_dir() && !ignore.is_ignored(&p, true) {
+                if p.is_dir() && !rules.lock().unwrap().ignore.is_ignored(&p, true) {
                     for d in unignored_dirs(&p) {
                         let _ = watcher.watch(&d, RecursiveMode::NonRecursive);
                     }
@@ -2321,17 +2567,25 @@ fn spawn_watcher(tx: broadcast::Sender<String>, root: PathBuf) {
                     let _ = watcher.unwatch(&dir);
                     eprintln!(
                         "watch flood: {count} events in {}s from {}; unwatched to protect CPU",
-                        WATCH_WINDOW.as_secs(),
+                        window.as_secs(),
                         dir.display()
                     );
                 }
             }
 
-            if dirty.swap(false, Ordering::Relaxed) {
+            checks.store(0, Ordering::Relaxed);
+            let mut changed = dirty.swap(false, Ordering::Relaxed);
+            if git_dirty.swap(false, Ordering::Relaxed) {
+                let next = git_state(&root);
+                changed |= next != state;
+                state = next;
+            }
+            if changed {
                 let _ = tx.send("changed".to_string());
             }
         }
     });
+    true
 }
 
 pub async fn run_on_port_with_callback<F>(
@@ -2485,6 +2739,7 @@ rename to d.txt
         assert_eq!(entries[1].deletions, 2);
         assert_eq!(entries[2].path, "d.txt");
         assert_eq!(entries[2].status, "renamed");
+        assert_eq!(entries[2].old_path.as_deref(), Some("c.txt"));
         assert_eq!(entries[2].additions, 1);
         assert_eq!(entries[2].deletions, 1);
     }
@@ -2684,7 +2939,7 @@ diff --git a/h b/h
 
         async fn files(&self, rev: &str) -> Vec<serde_json::Value> {
             self.query(
-                "query($repo:String!, $rev:String!) { files(repo:$repo, rev:$rev) { path status additions deletions visibleLines } }",
+                "query($repo:String!, $rev:String!) { files(repo:$repo, rev:$rev) { path oldPath status additions deletions visibleLines } }",
                 rev,
             ).await["files"].as_array().unwrap().to_vec()
         }
@@ -2954,9 +3209,18 @@ diff --git a/h b/h
             assert_eq!(files.len(), 3);
             let file = files.iter().find(|f| f["path"] == renamed).unwrap();
             assert_eq!(file["status"], "renamed");
+            assert_eq!(file["oldPath"], "original.txt");
             assert_eq!(file["additions"], 1);
             assert_eq!(file["deletions"], 1);
             assert!(file["visibleLines"].as_i64().unwrap() > 2);
+            let rename = diff_text(rev, repo.path(), Some(renamed), false)
+                .await
+                .map_err(backend_error_text)
+                .unwrap();
+            let rename = String::from_utf8(rename).unwrap();
+            assert!(rename.contains("rename from original.txt\n"), "{rename}");
+            assert!(rename.contains("\n-seven\n+changed\n"), "{rename}");
+            assert_eq!(rename.matches("diff --git ").count(), 1);
             let literal = diff_text(rev, repo.path(), Some("bracket[1].txt"), false)
                 .await
                 .map_err(backend_error_text)
@@ -3004,5 +3268,230 @@ diff --git a/h b/h
         assert!(validate_file_path("nested/bracket[1].txt").is_ok());
         assert!(validate_file_path("/absolute").is_err());
         assert!(validate_file_path("nested/../not-a-canonical-file").is_err());
+    }
+
+    #[test]
+    fn combined_diffs_count_rows_per_file() {
+        let body = "@@@ -1,3 -1,4 +1,7 @@@ fn main() {\n  one\n++<<<<<<< HEAD\n +ours\n++=======\n+ theirs\n++>>>>>>> topic\n -gone\n  end\ntrailing\n";
+        let diff = format!(
+            "diff --cc a.txt\n--- a/a.txt\n+++ b/a.txt\n{body}diff --combined b.txt\n{body}"
+        );
+        for path in ["a.txt", "b.txt"] {
+            let lines = count(&diff, path);
+            assert_eq!((lines.unified, lines.split), (9, 8), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signature_output_is_not_part_of_a_commit_diff() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TestRepo::new();
+        repo.write(
+            ".git/gpg",
+            b"#!/bin/sh\ncase \"$*\" in\n*--verify*) echo 'gpg: Good signature' >&2; echo '[GNUPG:] GOODSIG 1 x' ;;\n*) cat >/dev/null; echo '[GNUPG:] SIG_CREATED ' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n' ;;\nesac\n",
+        );
+        let gpg = repo.0.join(".git/gpg");
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.git(&["config", "gpg.program", gpg.to_str().unwrap()]);
+        repo.git(&["config", "log.showSignature", "true"]);
+        repo.write("a.txt", b"one\n");
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-qSkey", "-m", "signed"]);
+        assert_eq!(repo.files("HEAD").await[0]["additions"], 1);
+        let diff = diff_text("HEAD", repo.path(), None, false).await;
+        assert!(diff.is_ok_and(|diff| diff.starts_with(b"diff --git ")));
+    }
+
+    #[tokio::test]
+    async fn subdirectory_selects_the_whole_repository() {
+        let repo = TestRepo::new();
+        repo.write("d/a.txt", b"one\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write("d/a.txt", b"two\n");
+        repo.write("d/new.txt", b"new\n");
+        let dir = repo.0.join("d");
+        let files = build_schema()
+            .execute(
+                async_graphql::Request::new(
+                    "query($repo:String!) { files(repo:$repo, rev:\"working\") { path } }",
+                )
+                .variables(async_graphql::Variables::from_json(
+                    serde_json::json!({ "repo": dir }),
+                )),
+            )
+            .await;
+        assert_eq!(
+            files.data.into_json().unwrap(),
+            serde_json::json!({"files": [{"path": "d/a.txt"}, {"path": "d/new.txt"}]})
+        );
+        let diff = diff_text("working", dir.to_str().unwrap(), Some("d/a.txt"), false).await;
+        assert!(diff.is_ok_and(|diff| !diff.is_empty()));
+        // A Git directory is not inside the work tree it belongs to.
+        let bare = repo.0.join("bare.git");
+        repo.git(&["init", "-q", "--bare", "bare.git"]);
+        assert_eq!(top_level(bare.clone()), bare);
+        assert_eq!(
+            top_level("/no/such/path".into()),
+            Path::new("/no/such/path")
+        );
+    }
+
+    #[test]
+    fn only_names_of_this_machine_are_local_hosts() {
+        let local = |host| is_local_host(host, Some("https://sa.test:8443/x"));
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:7801",
+            "localhost:80",
+            "LOCALHOST",
+            "sa-api.localhost",
+            "sa.test",
+        ] {
+            assert!(local(host), "{host}");
+        }
+        for host in [
+            "evil.example:7801",
+            "127.0.0.1.evil.example",
+            "notlocalhost",
+            "localhost.evil.example",
+            "",
+        ] {
+            assert!(!local(host), "{host}");
+        }
+        assert!(!is_local_host("sa.test", None));
+    }
+
+    struct Watch(broadcast::Receiver<String>);
+
+    impl Watch {
+        const WINDOW: Duration = Duration::from_millis(100);
+
+        async fn start(repo: &TestRepo) -> Self {
+            let (tx, rx) = broadcast::channel(1024);
+            assert!(spawn_watcher(tx, repo.0.clone(), Self::WINDOW));
+            let mut watch = Self(rx);
+            for i in 0..100 {
+                repo.write("probe.txt", format!("{i}").as_bytes());
+                if tokio::time::timeout(Self::WINDOW, watch.0.recv())
+                    .await
+                    .is_ok()
+                {
+                    watch.settle().await;
+                    return watch;
+                }
+            }
+            panic!("the watcher reports no change");
+        }
+
+        async fn settle(&mut self) {
+            while self.changed_within(Self::WINDOW * 5).await {}
+        }
+
+        async fn changed_within(&mut self, limit: Duration) -> bool {
+            tokio::time::timeout(limit, self.0.recv()).await.is_ok()
+        }
+
+        async fn assert_change(&mut self, what: &str) {
+            assert!(self.changed_within(Duration::from_secs(10)).await, "{what}");
+            self.settle().await;
+        }
+
+        async fn assert_quiet(&mut self, what: &str) {
+            assert!(!self.changed_within(Self::WINDOW * 5).await, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewing_changes_does_not_report_a_change() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", b"one\n");
+        repo.write("same.txt", b"same\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write("a.txt", b"two\n");
+        let mut watch = Watch::start(&repo).await;
+        // Same content, new timestamp: `git diff` refreshes the index.
+        repo.write("same.txt", b"same\n");
+        watch.assert_change("write").await;
+        for _ in 0..3 {
+            assert_eq!(repo.files("working").await.len(), 2);
+            std::fs::read(repo.0.join("a.txt")).unwrap();
+            watch.assert_quiet("read").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn git_only_changes_are_reported() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", b"one\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        let mut watch = Watch::start(&repo).await;
+        repo.git(&["add", "probe.txt"]);
+        watch.assert_change("add").await;
+        repo.git(&["commit", "-qm", "staged"]);
+        watch.assert_change("commit").await;
+        repo.git(&["reset", "-q", "--soft", "HEAD^"]);
+        watch.assert_change("reset").await;
+        repo.git(&["update-ref", "refs/heads/new/topic", "HEAD"]);
+        watch.assert_change("ref in a new directory").await;
+        repo.git(&["status"]);
+        watch.assert_quiet("status").await;
+    }
+
+    #[tokio::test]
+    async fn linked_worktree_reports_its_own_commits() {
+        let repo = TestRepo::new();
+        repo.git(&["commit", "--allow-empty", "-qm", "base"]);
+        repo.git(&["worktree", "add", "-q", ".git/linked", "-b", "topic"]);
+        let linked = std::mem::ManuallyDrop::new(TestRepo(repo.0.join(".git/linked")));
+        let state = git_state(&linked.0);
+        let dirty = Arc::new(AtomicBool::new(false));
+        let _watcher = watch_git_dir(&linked.0, dirty.clone()).unwrap();
+        linked.git(&["commit", "--allow-empty", "-qm", "linked"]);
+        for _ in 0..100 {
+            if dirty.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dirty.load(Ordering::Relaxed));
+        assert_ne!(git_state(&linked.0), state);
+    }
+
+    #[tokio::test]
+    async fn busy_ignored_file_does_not_hide_an_edit() {
+        let repo = TestRepo::new();
+        repo.write(".gitignore", b"*.log\n");
+        let mut watch = Watch::start(&repo).await;
+        for i in 0..400 {
+            repo.write("hot.log", format!("{i}").as_bytes());
+        }
+        watch.assert_quiet("ignored file").await;
+        for i in 0..400 {
+            repo.write("hot.log", format!("{i}").as_bytes());
+        }
+        repo.write("a.txt", b"edit\n");
+        watch.assert_change("edit").await;
+    }
+
+    #[tokio::test]
+    async fn ignore_rules_follow_the_gitignore_file() {
+        let repo = TestRepo::new();
+        repo.write(".gitignore", b"out/\n");
+        repo.write("out/a.txt", b"one\n");
+        let mut watch = Watch::start(&repo).await;
+        repo.write("out/a.txt", b"two\n");
+        watch.assert_quiet("ignored directory").await;
+        repo.write(".gitignore", b"*.tmp\n");
+        watch.assert_change("gitignore").await;
+        repo.write("q.tmp", b"new\n");
+        watch.assert_quiet("newly ignored file").await;
+        repo.write("out/a.txt", b"three\n");
+        watch
+            .assert_change("directory that is no longer ignored")
+            .await;
     }
 }

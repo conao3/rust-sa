@@ -72,6 +72,7 @@ function fileSig(files: FileEntry[]): string {
   return JSON.stringify(
     files.map((f) => [
       f.path,
+      f.oldPath,
       f.status,
       f.additions,
       f.deletions,

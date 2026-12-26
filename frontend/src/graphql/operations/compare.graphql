@@ -1,6 +1,7 @@
 query Files($rev: String!, $repo: String, $w: Boolean, $patch: String) {
   files(rev: $rev, repo: $repo, w: $w, patch: $patch) {
     path
+    oldPath
     status
     additions
     deletions
