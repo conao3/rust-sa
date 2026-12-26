@@ -1,0 +1,311 @@
+{
+  "base": "fc9a4bebb46b1b847abd8ee5ea7dd859420bf6a0",
+  "stage1_commit": "9af738915fb9e5b8cc1ac347081af29745477913",
+  "role": "independent disprover",
+  "summary": {
+    "total": 26,
+    "survived": 18,
+    "disproved": 5,
+    "vetoed": 3
+  },
+  "victim_sleep_veto": "The thread names the Victim-Sleep Veto Rule without defining it. It was read as: reject any gain that comes only from shortening or removing a deliberate wait. No item was vetoed on that ground, so no verdict depends on this reading. F12 is not such a gain: the initial state already loads all patches when a query is set, so the wait was never meant to apply there; the 2 s watch window, the 1.5 s debounce and the 2.5 s deferral stay.",
+  "findings": [
+    {
+      "id": "F01",
+      "verdict": "survived",
+      "stage1_severity": "high",
+      "severity": "medium",
+      "check": "reproduced",
+      "evidence": "A plain read emitted an event 2 of 2 times and files(working) 4 of 4 times; the idle control gave 0. A replay of the client loop ran 9 refreshes in 20 s with no edits. rev HEAD does not loop (0 of 2).",
+      "correction": "Impact corrected: the page does not visibly refresh. refreshFiles compares fileSig and only bumps refreshKey when it changed, as the README documents. The cost is an endless files query (several git processes) while a working review with a modified file is open.",
+      "fix_constraint": "Limit the watcher to EventKindMask::CORE. Land F04 with it.",
+      "title": "Reading a file counts as a change, so an open review refreshes itself forever"
+    },
+    {
+      "id": "F02",
+      "verdict": "survived",
+      "stage1_severity": "high",
+      "severity": "high",
+      "check": "reproduced",
+      "evidence": "files reports renamed +1/-1 with 9 visible rows; /api/diff?path=new.txt returns \"new file mode\" with 40 added lines; the base blob for the new path is empty with status 200. The whole diff does contain \"rename from\".",
+      "correction": "",
+      "fix_constraint": "FileEntry is a GraphQL output type: add the old path as a new nullable field only.",
+      "title": "A renamed file is shown as a completely new file in the review pane"
+    },
+    {
+      "id": "F03",
+      "verdict": "survived",
+      "stage1_severity": "high",
+      "severity": "high",
+      "check": "reproduced",
+      "evidence": "Without noise 2 of 2 edits were seen. With an ignored log written 400 times per second 1 of 4 was seen; after the noise 2 of 2.",
+      "correction": "Worse than claimed: 20 writes per second already lost 2 of 4 edits, because each write costs several events and the budget is 64 per 2 s window. Nothing is logged.",
+      "fix_constraint": "Keep the per-window bound on ignore matching; it protects the CPU on purpose.",
+      "title": "Edits are missed while an ignored file in a watched directory is busy"
+    },
+    {
+      "id": "F04",
+      "verdict": "survived",
+      "stage1_severity": "medium",
+      "severity": "medium",
+      "check": "reproduced",
+      "evidence": "Moving HEAD to a branch with the same tree, committing staged work and reset --soft each produced 0 events.",
+      "correction": "Evidence corrected: \"an empty commit produced 0 events\" did not reproduce here (1 event in 2 of 2). git add also gave 1 event. The likely source is git opening worktree files, which is the F01 defect, so fixing F01 alone makes F04 worse.",
+      "fix_constraint": "The two fixes must land together, and backend git calls that refresh the index must not trigger a loop.",
+      "title": "Changes only in .git never refresh the view"
+    },
+    {
+      "id": "F05",
+      "verdict": "survived",
+      "stage1_severity": "medium",
+      "severity": "medium",
+      "check": "reproduced with a stub gpg.program",
+      "evidence": "With log.showSignature=true the diff starts with \"gpg: Good signature\" and additions is 0; with false it is 1.",
+      "correction": "The comment hash claim was confirmed by reading only: hash_diff runs the same show arguments.",
+      "fix_constraint": "Add --no-show-signature to the show arguments only; git diff does not take it.",
+      "title": "log.showSignature corrupts the diff of a signed commit"
+    },
+    {
+      "id": "F06",
+      "verdict": "survived",
+      "stage1_severity": "medium",
+      "severity": "medium",
+      "check": "reproduced in Chromium for the state after a rebind",
+      "evidence": "Host evil.example with a matching Origin got 200 from graphql and diff. Chromium with evil.example mapped to 127.0.0.1 loaded the page and read /api/graphql as same-origin. The control with Sec-Fetch-Site: cross-site got 403.",
+      "correction": "The DNS rebinding step itself was not run. The attacker also needs the port, which is dynamic by default.",
+      "fix_constraint": "Allow 127.0.0.1, localhost and the documented portless names, or the dev setup breaks.",
+      "title": "The server accepts any Host header"
+    },
+    {
+      "id": "F07",
+      "verdict": "survived",
+      "stage1_severity": "medium",
+      "severity": "low",
+      "check": "reproduced",
+      "evidence": "With repo=<root>/d the untracked file is listed as un.txt while the tracked one is d/a.txt, and the per-file diff of d/a.txt is empty (107 bytes from the root).",
+      "correction": "Part of the evidence is void: tree returns [] for the repository root too, see MISSED-1. The UI and CLI normalise the path, so only typed URLs and API callers are affected.",
+      "fix_constraint": "Resolve to the top level. Do not start rejecting paths that work today.",
+      "title": "A repo parameter that points at a subdirectory gives wrong results"
+    },
+    {
+      "id": "F08",
+      "verdict": "survived",
+      "stage1_severity": "medium",
+      "severity": "low",
+      "check": "reproduced",
+      "evidence": "After *.tmp was added to .gitignore, new .tmp files still emitted an event 2 of 2 times, while git check-ignore matches them.",
+      "correction": "Severity lowered: the effect is one extra files query. The reverse case, a rule being removed, was not tested.",
+      "fix_constraint": "Reload outside the notify callback.",
+      "title": "Ignore rules are loaded once per server run"
+    },
+    {
+      "id": "F09",
+      "verdict": "survived",
+      "stage1_severity": "low",
+      "severity": "low",
+      "check": "reproduced",
+      "evidence": "For staging..working with two conflicts, a.txt has 14 visible rows and b.txt has 0. The working review is correct (7 and 7).",
+      "correction": "",
+      "fix_constraint": "Also check the hunk header parser: combined hunks start with \"@@@\" and list two old ranges.",
+      "title": "Two or more conflicted files share one row count"
+    },
+    {
+      "id": "F10",
+      "verdict": "vetoed",
+      "stage1_severity": "low",
+      "severity": "none",
+      "check": "measured; suggested fix tried and broken",
+      "evidence": "No-op headless build: 1.54 to 1.61 s without dist, 0.19 to 0.21 s with it.",
+      "correction": "The gain exists only for a build with no edits: after touching server.rs it took 1.76 s with dist and 1.59 s without. The suggested fix is harmful: after creating dist and building, the server from the original build.rs serves the new page, while the one from the suggested fix still serves the empty placeholder.",
+      "fix_constraint": "Keep the current behaviour.",
+      "title": "The crate is rebuilt by every headless cargo command when src-tauri/dist is missing"
+    },
+    {
+      "id": "F11",
+      "verdict": "survived",
+      "stage1_severity": "low",
+      "severity": "low",
+      "check": "reproduced",
+      "evidence": "With the inotify instance limit at 0 in a user namespace the watcher failed. After raising the limit, the same repository still got 0 events and a new one got 1.",
+      "correction": "Upgraded from by reading to reproduced.",
+      "fix_constraint": "watcher_for is public: keep its signature.",
+      "title": "A failed watcher stays cached"
+    },
+    {
+      "id": "F12",
+      "verdict": "survived",
+      "stage1_severity": "low",
+      "severity": "low",
+      "check": "reproduced in jsdom",
+      "evidence": "25 files with a query in the URL: the counter shows 1 / 20 up to 2.2 s and 1 / 25 at 2.8 s. The first render does request all 25 patches, but the mount effect cancels the last 5 and requests them again later.",
+      "correction": "The 2.5 s timer itself is a deliberate deferral and must stay for reviews without a query.",
+      "fix_constraint": "Do not reset loadAllPatches while a query is set.",
+      "title": "A shared search link waits 2.5 s on reviews with more than 20 files"
+    },
+    {
+      "id": "F13",
+      "verdict": "disproved",
+      "stage1_severity": "low",
+      "severity": "none",
+      "check": "checked",
+      "evidence": "The promise is kept after clearBlobCache, and 45.8 KB of source gives 456.9 KB of HTML.",
+      "correction": "Documented design: the README says /browse caches highlight output by theme, language and content so that flipping between files is instant. The key is the content, so an entry is never stale. Growth is limited to files the user opened, and no harm was measured.",
+      "fix_constraint": "",
+      "title": "The highlight cache never shrinks"
+    },
+    {
+      "id": "F14",
+      "verdict": "vetoed",
+      "stage1_severity": "low",
+      "severity": "none",
+      "check": "by reading only",
+      "evidence": "subscribe_events spawns one task per call, and the task ends only when a send fails or the channel closes.",
+      "correction": "Neither the auditor nor this check ran the desktop app (webkit2gtk is missing here), and no cost was measured. An idle task only waits on a broadcast channel. The suggested fix widens the IPC surface with a new command and a changed return type.",
+      "fix_constraint": "",
+      "title": "Desktop event subscriptions are never cancelled"
+    },
+    {
+      "id": "F15",
+      "verdict": "survived",
+      "stage1_severity": "low",
+      "severity": "low",
+      "check": "verified by removal",
+      "evidence": "No caller passes the props. Removing both props, the initial parameter and skipNextFetch in a copy: tsc passes and vitest passes 29 of 29.",
+      "correction": "",
+      "fix_constraint": "Private frontend code, no public API.",
+      "title": "initialPatches and initialPatch are never supplied"
+    },
+    {
+      "id": "F16",
+      "verdict": "vetoed",
+      "stage1_severity": "low",
+      "severity": "none",
+      "check": "checked",
+      "evidence": "spec_to_diff_args is a pub fn in the published crate conao3-sa and appears in api-surface.before.txt.",
+      "correction": "Public API protection. Removing it is a breaking change for a gain of a few lines.",
+      "fix_constraint": "",
+      "title": "spec_to_diff_args and base_diff_extras exist only for tests"
+    },
+    {
+      "id": "F17",
+      "verdict": "disproved",
+      "stage1_severity": "low",
+      "severity": "none",
+      "check": "checked by reading and grep",
+      "evidence": "gitStatusKey is identical in compare.$.tsx and graph.tsx. run_with_port is private and has one caller, which only forwards to it.",
+      "correction": "The duplicates are real but tiny: one four-line helper and one private forwarder, with no wrong behaviour. This is low-signal churn. The third pair, backend_error_to_string, cannot be merged without a new public item, because main.rs is another crate.",
+      "fix_constraint": "",
+      "title": "Small duplicates"
+    },
+    {
+      "id": "F18",
+      "verdict": "disproved",
+      "stage1_severity": "low",
+      "severity": "none",
+      "check": "mutation test",
+      "evidence": "A mutant that counts deletion-only groups twice in split mode is killed by split_count_never_exceeds_unified and by no other split test.",
+      "correction": "The claim that it proves nothing beyond the exact tests is false. The runtime is below 0.01 s, so deletion gains nothing. A mutant that drops deletion-only groups survives all five split tests, so the area needs more coverage, not less.",
+      "fix_constraint": "",
+      "title": "split_count_never_exceeds_unified proves nothing the exact tests do not"
+    },
+    {
+      "id": "CI1",
+      "verdict": "survived",
+      "stage1_severity": null,
+      "severity": "medium",
+      "check": "verified with the Actions API",
+      "evidence": "Commits fc9a4be, 677060c, 7215b99, 66a54c3, 00b58ff and 0ea4729 each have a push run and a pull_request run.",
+      "correction": "Saves runner time, not waiting time. Branches without a pull request lose CI; run 51984276676 on codex/theo-fleet-rust-sa is such a case.",
+      "fix_constraint": "Owner decision on that trade-off before it is applied.",
+      "title": "Every pull request runs CI twice"
+    },
+    {
+      "id": "CI2",
+      "verdict": "survived",
+      "stage1_severity": null,
+      "severity": "medium",
+      "check": "verified (headless only)",
+      "evidence": "Clean headless test build, both at 2 jobs side by side: 149.7 to 121.9 CPU seconds, target 1782 to 664 MB, gzip archive 508 to 208 MB. Cache restore and save took 52 and 54 s in run 51730491753, 82 and 50 s in run 51720739266.",
+      "correction": "The desktop build could not be repeated here, and the CI saving is not measured.",
+      "fix_constraint": "Set the variables in ci.yml only, not in Cargo.toml, and change the cache key in the same commit. The key holds only the Cargo.lock hash and an exact hit is not saved again, so without a new key every run would rebuild the dependencies.",
+      "title": "Debug info and incremental files make the cargo cache large"
+    },
+    {
+      "id": "CI3",
+      "verdict": "survived",
+      "stage1_severity": null,
+      "severity": "low",
+      "check": "verified",
+      "evidence": "The step took 26 s in run 49979729772. cargo publish --no-verify --dry-run succeeds on this VM, which has no webkit2gtk. No other step of the job compiles the crate.",
+      "correction": "",
+      "fix_constraint": "Remove it from the check job only; ci.yml still needs it.",
+      "title": "The release check job installs unused Tauri libraries"
+    },
+    {
+      "id": "CI4",
+      "verdict": "survived",
+      "stage1_severity": null,
+      "severity": "low",
+      "check": "baseline verified, saving estimated",
+      "evidence": "Setup and SPA build took 21 s in build-headless and 19 s in publish. build-headless is the longer branch before github-release.",
+      "correction": "The saving after an artifact download is an estimate (downloads in that run took 0 and 2 s). Releases are rare.",
+      "fix_constraint": "Build the artifact from the version commit. Lowest priority of the CI items.",
+      "title": "The release builds the SPA three times"
+    },
+    {
+      "id": "CI5",
+      "verdict": "disproved",
+      "stage1_severity": null,
+      "severity": "none",
+      "check": "not verifiable",
+      "evidence": "The step took 12 and 9 s in the two runs checked.",
+      "correction": "The only measured gain is 1.1 s locally. The CI gain was never measured, and the desktop build is not possible on this VM. CI2 and CI4 differ: they remove steps or data that cost tens of seconds in the recorded runs.",
+      "fix_constraint": "",
+      "title": "The schema check rebuilds the desktop binary"
+    },
+    {
+      "id": "T1",
+      "verdict": "survived",
+      "stage1_severity": null,
+      "severity": "medium",
+      "check": "benchmarked again",
+      "evidence": "500 files, 10 interleaved pairs, 6 connections, release build: 863.1 to 28.3 ms, 30.74x, 95% lower bound 28.27x. Byte counts are equal.",
+      "correction": "Narrowed: a commit review also requests two blobs per file. With those included the ratio is 2.22x (lower bound 2.17x). The full gain applies only to working and staging reviews, which request no blobs. Browser time was not measured.",
+      "fix_constraint": "Keep the first 20 files fast and keep the per-file route, which is public HTTP API. Splitting must handle renames, see F02.",
+      "title": "One request per file in a git review"
+    },
+    {
+      "id": "T2",
+      "verdict": "survived",
+      "stage1_severity": null,
+      "severity": "medium",
+      "check": "benchmarked again",
+      "evidence": "300 files, 10 interleaved pairs: 105.9 to 0.8 ms, 131.96x, 95% lower bound 110.12x. Byte counts are equal.",
+      "correction": "The cost grows with files times patch size. At 300 files the absolute gain is about 0.1 s. Browser time was not measured.",
+      "fix_constraint": "Can be fixed on the server alone by caching the parsed entries per patch id; that variant was not measured.",
+      "title": "The whole patch is parsed again for each file"
+    },
+    {
+      "id": "T3",
+      "verdict": "disproved",
+      "stage1_severity": null,
+      "severity": "none",
+      "check": "by reading",
+      "evidence": "The audit itself calls it an upper bound.",
+      "correction": "It compares two git command lines, not two versions of this program: no batch endpoint exists, and HTTP and client cost are left out. It is a speculative new API, not a verified win.",
+      "fix_constraint": "",
+      "title": "One git process per blob"
+    }
+  ],
+  "missed_by_stage1": [
+    {
+      "id": "MISSED-1",
+      "title": "The tree query returns an empty list with git 2.43.0",
+      "file": "src-tauri/src/server.rs",
+      "line": 617,
+      "evidence": "git ls-tree -r --name-only -z --end-of-options HEAD -- treats the trailing \"--\" as a path filter. With git 2.43.0 it prints nothing and exits 0; without \"--\" it lists the files. The tree query returned [] for the root of a repository with committed files, so /browse has no file list.",
+      "suggested_fix": "Drop the trailing \"--\" and add a test with a committed file.",
+      "note": "Found while checking F07. Not a Stage 1 finding and not counted. Only git 2.43.0 was tested."
+    }
+  ]
+}
