@@ -1,0 +1,386 @@
+# Public API surface before any change
+Base: fc9a4bebb46b1b847abd8ee5ea7dd859420bf6a0
+
+## Rust library crate conao3_sa (src-tauri/src, pub items)
+src-tauri/src/lib.rs:1:pub mod server;
+src-tauri/src/server.rs:322:pub struct Query;
+src-tauri/src/server.rs:692:pub struct Mutation;
+src-tauri/src/server.rs:816:pub type AppSchema = Schema<Query, Mutation, EmptySubscription>;
+src-tauri/src/server.rs:818:pub fn build_schema() -> AppSchema {
+src-tauri/src/server.rs:1624:pub enum BackendError {
+src-tauri/src/server.rs:1782:pub async fn diff_text(
+src-tauri/src/server.rs:1817:pub fn spec_to_diff_args(rev: &str) -> (&'static str, Vec<String>) {
+src-tauri/src/server.rs:1842:pub async fn blob_text(rev: &str, repo: &str, path: &str) -> Result<Vec<u8>, BackendError> {
+src-tauri/src/server.rs:1874:pub async fn watcher_for(repo: &str) -> Result<broadcast::Sender<String>, String> {
+src-tauri/src/server.rs:1878:pub fn register_stdin_patch(patch: Vec<u8>) -> String {
+src-tauri/src/server.rs:2337:pub async fn run_on_port_with_callback<F>(
+
+## Binary-private pub items (src-tauri/src/cli.rs, not reachable from the library)
+11:pub const EXIT_PARAM: i32 = 252;
+12:pub const EXIT_TARGET: i32 = 254;
+13:pub const EXIT_OTHER: i32 = 255;
+16:pub enum CliError {
+23:    pub fn exit_code(&self) -> i32 {
+31:    pub fn message(&self) -> &str {
+46:pub struct Cli {
+54:pub struct GlobalArgs {
+64:pub enum OutputFormat {
+71:pub enum Command {
+88:pub enum DiffCommand {
+94:pub enum ServerCommand {
+100:pub enum SchemaCommand {
+107:pub enum DesktopCommand {
+113:pub struct Bytes(pub Arc<Vec<u8>>);
+117:pub struct OpenReviewArgs {
+139:pub struct StartServerArgs {
+146:pub struct GetGraphqlSchemaArgs {}
+150:pub struct StartAppArgs {}
+154:pub struct ServerEndpoints {
+164:pub struct OpenReviewOutput {
+173:pub struct GetGraphqlSchemaOutput {
+177:pub enum Parsed {
+182:pub fn parse(args: Vec<OsString>) -> Parsed {
+256:pub fn emit(global: &GlobalArgs, value: &Value) {
+264:pub fn render(format: OutputFormat, value: &Value) -> String {
+
+## Tauri IPC commands (desktop feature)
+27-async fn graphql(
+46-async fn diff(
+60-async fn blob(rev: String, repo: String, path: String) -> Result<String, String> {
+69-async fn subscribe_events(repo: String, channel: Channel<String>) -> Result<(), String> {
+90-async fn open_new_window(app: AppHandle) -> Result<(), String> {
+
+## HTTP routes
+2097:            "/api/graphql",
+2100:        .route("/api/diff", get(diff_handler))
+2101:        .route("/api/blob", get(blob_handler))
+2102:        .route("/api/events", get(events_handler))
+2103:        .fallback(static_handler)
+
+## Cargo features
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-plugin-shell", "dep:tauri-build"]
+
+## sa  --help (headless build)
+Local git diff & repo reviewer
+
+Usage: sa [OPTIONS] <COMMAND>
+
+Commands:
+  diff    Review git diffs in the browser
+  server  Headless axum backend with the embedded SPA
+  schema  GraphQL schema of the backend
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print parsed parameters and internal steps to stderr
+  -h, --help             Print help
+  -V, --version          Print version
+
+## sa diff --help (headless build)
+Review git diffs in the browser
+
+Usage: sa diff [OPTIONS] <COMMAND>
+
+Commands:
+  open-review  Start the backend and open the diff reviewer for a revision spec or a unified diff
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print parsed parameters and internal steps to stderr
+  -h, --help             Print help
+
+## sa diff open-review --help (headless build)
+Start the backend and open the diff reviewer for a revision spec or a unified diff
+
+Usage: sa diff open-review [OPTIONS]
+
+Options:
+      --output <OUTPUT>    Output format [default: json] [possible values: json, text, table]
+      --spec <STRING>      Git revision, range (A..B, A...B), or pseudo revision (working, staging) to review
+      --debug              Print parsed parameters and internal steps to stderr
+      --patch <STRING>     Unified diff to review (file:///dev/stdin reads it from stdin)
+      --ignore-whitespace  Ignore whitespace differences when reviewing a Git revision or range
+      --port <INTEGER>     Localhost port to bind (default: PORT, otherwise a dynamic port)
+      --open               Open the review URL in the system browser (default)
+      --no-open            Print the review URL without opening the system browser
+  -h, --help               Print help
+
+## sa server --help (headless build)
+Headless axum backend with the embedded SPA
+
+Usage: sa server [OPTIONS] <COMMAND>
+
+Commands:
+  start-server  Start the headless backend (`/api/*` and the embedded SPA)
+  help          Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print parsed parameters and internal steps to stderr
+  -h, --help             Print help
+
+## sa server start-server --help (headless build)
+Start the headless backend (`/api/*` and the embedded SPA)
+
+Usage: sa server start-server [OPTIONS]
+
+Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --port <INTEGER>   Localhost port to bind (default: PORT, otherwise a dynamic port)
+      --debug            Print parsed parameters and internal steps to stderr
+  -h, --help             Print help
+
+## sa schema --help (headless build)
+GraphQL schema of the backend
+
+Usage: sa schema [OPTIONS] <COMMAND>
+
+Commands:
+  get-graphql-schema  Print the GraphQL SDL of the backend
+  help                Print this message or the help of the given subcommand(s)
+
+Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print parsed parameters and internal steps to stderr
+  -h, --help             Print help
+
+## sa schema get-graphql-schema --help (headless build)
+Print the GraphQL SDL of the backend
+
+Usage: sa schema get-graphql-schema [OPTIONS]
+
+Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print parsed parameters and internal steps to stderr
+  -h, --help             Print help
+
+## GraphQL SDL
+type Commit {
+	sha: String!
+	short: String!
+	message: String!
+	author: String!
+	when: String!
+	refs: String!
+	parents: [String!]!
+}
+
+type DirEntry {
+	name: String!
+	isDir: Boolean!
+	isGitRepo: Boolean!
+	isHidden: Boolean!
+}
+
+type DirListing {
+	path: String!
+	parent: String
+	entries: [DirEntry!]!
+}
+
+type FileEntry {
+	path: String!
+	status: String!
+	additions: Int!
+	deletions: Int!
+	"""
+	Row count the *unified* viewer will paint (hunk headers + body lines).
+	Frontend uses this to lock min-height in unified mode so streaming
+	hunks don't push later files down (CLS=0) without leaving gaps.
+	"""
+	visibleLines: Int!
+	"""
+	Row count the *split* viewer will paint. In split mode pierre/diffs
+	pairs adjacent additions and deletions on the same row so each
+	change group contributes `max(adds, dels)` rather than `adds + dels`.
+	"""
+	visibleLinesSplit: Int!
+}
+
+type GitRef {
+	name: String!
+	shortSha: String!
+	isCurrent: Boolean!
+}
+
+type Mutation {
+	setPreferences(theme: String): Preferences!
+	addComment(repo: String!, rev: String!, w: Boolean, input: ReviewCommentInput!): [ReviewComment!]!
+	deleteComment(repo: String!, rev: String!, w: Boolean, id: String!): [ReviewComment!]!
+	clearComments(repo: String!, rev: String!, w: Boolean): [ReviewComment!]!
+	recordRecent(repo: String!, spec: String): [RecentEntry!]!
+	removeRecent(repo: String!): [RecentEntry!]!
+}
+
+type Preferences {
+	theme: String!
+}
+
+type Query {
+	health: String!
+	preferences: Preferences!
+	listDir(path: String): DirListing!
+	validateRepo(repo: String!): RepoValidation!
+	recents: [RecentEntry!]!
+	repoCandidates(limit: Int): [RepoCandidate!]!
+	files(rev: String, repo: String, w: Boolean, patch: String): [FileEntry!]!
+	commits(limit: Int, skip: Int, repo: String!): [Commit!]!
+	branches(repo: String!): [GitRef!]!
+	tags(repo: String!): [GitRef!]!
+	tree(repo: String!, rev: String): [String!]!
+	comments(repo: String!, rev: String!, w: Boolean): [ReviewComment!]!
+}
+
+type RecentEntry {
+	repo: String!
+	spec: String
+	visitedAt: String!
+}
+
+type RepoCandidate {
+	path: String!
+	source: String!
+}
+
+type RepoValidation {
+	ok: Boolean!
+	path: String
+	message: String
+}
+
+type ReviewComment {
+	id: String!
+	path: String!
+	side: String!
+	startLineNumber: Int!
+	endLineNumber: Int!
+	author: String!
+	body: String!
+	createdAt: String!
+}
+
+input ReviewCommentInput {
+	path: String!
+	side: String!
+	startLineNumber: Int!
+	endLineNumber: Int!
+	author: String!
+	body: String!
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: Query
+	mutation: Mutation
+}
+
+## Frontend exported symbols (src/lib, src/components)
+frontend/src/lib/apollo.ts:18:export function isTauri
+frontend/src/lib/apollo.ts:52:export const apolloClient
+frontend/src/lib/apollo.ts:72:export async function executeGraphQL
+frontend/src/lib/highlight.ts:78:export function detectLang
+frontend/src/lib/highlight.ts:88:export function highlightCode
+frontend/src/lib/sse.ts:5:export function useEvents
+frontend/src/lib/git-graph.ts:1:export interface GraphCommit
+frontend/src/lib/git-graph.ts:6:export interface GraphNode
+frontend/src/lib/git-graph.ts:17:export function laneColor
+frontend/src/lib/git-graph.ts:25:export function layoutGraph
+frontend/src/lib/diff-search.ts:1:export interface DiffSearchFile
+frontend/src/lib/diff-search.ts:5:export interface DiffSearchHit
+frontend/src/lib/diff-search.ts:14:export function buildDiffSearchHits
+frontend/src/lib/search-highlight.ts:1:export function findMatchOffsets
+frontend/src/lib/search-highlight.ts:15:export interface LocatedOffset
+frontend/src/lib/search-highlight.ts:20:export function locateOffset
+frontend/src/lib/search-highlight.ts:35:export function collectMatchRanges
+frontend/src/lib/search-highlight.ts:63:export const SEARCH_HIGHLIGHT_CSS
+frontend/src/lib/search-highlight.ts:87:export function setSearchHighlights
+frontend/src/lib/search-highlight.ts:96:export function clearSearchHighlights
+frontend/src/lib/deep-active-input.ts:1:export function isDeepActiveInput
+frontend/src/lib/short-sha.ts:3:export function shortSha
+frontend/src/lib/short-sha.ts:12:export function shortenSpec
+frontend/src/lib/viewed.ts:3:export interface ViewedState
+frontend/src/lib/viewed.ts:25:export function useViewed
+frontend/src/lib/observer-pool.ts:25:export function observeInView
+frontend/src/lib/observer-pool.ts:47:export function observeHeight
+frontend/src/lib/preference.ts:3:export function usePreference
+frontend/src/lib/preference.ts:23:export function useRootAttribute
+frontend/src/lib/typed-query.ts:18:export type TypedQueryResult
+frontend/src/lib/typed-query.ts:23:export function useQuery
+frontend/src/lib/typed-query.ts:34:export function useMutation
+frontend/src/lib/blob-cache.ts:23:export function clearBlobCache
+frontend/src/lib/blob-cache.ts:27:export function fetchBlob
+frontend/src/lib/comments.ts:9:export type Side
+frontend/src/lib/comments.ts:11:export interface Comment
+frontend/src/lib/comments.ts:22:export interface CommentsState
+frontend/src/lib/comments.ts:33:export function useComments
+frontend/src/lib/server-preference.ts:9:export function useThemePreference
+frontend/src/lib/api-origin.ts:6:export function resolveApiOrigin
+frontend/src/lib/api-origin.ts:11:export function getApiOrigin
+frontend/src/lib/a11y-patches.ts:13:export function installA11yPatches
+frontend/src/lib/diff-api.ts:5:export interface DiffState
+frontend/src/lib/diff-api.ts:86:export interface FileBlobsState
+frontend/src/lib/diff-api.ts:94:export function useFileBlobs
+frontend/src/lib/diff-api.ts:157:export function useDiff
+frontend/src/lib/fuzzy.ts:1:export function fuzzyScore
+frontend/src/components/comment-composer.tsx:4:export interface CommentComposerProps
+frontend/src/components/comment-composer.tsx:13:export function CommentComposer
+frontend/src/components/graph-ref-section.tsx:8:export interface GitRef
+frontend/src/components/graph-ref-section.tsx:14:export function RefSection
+frontend/src/components/ui/button.tsx:13:export interface ButtonProps
+frontend/src/components/ui/button.tsx:18:export function Button
+frontend/src/components/ui/viewed-check.tsx:4:export interface ViewedCheckProps
+frontend/src/components/ui/viewed-check.tsx:9:export function ViewedCheck
+frontend/src/components/ui/kbd.tsx:4:export function Kbd
+frontend/src/components/ui/repo-combobox.tsx:15:export interface RepoOption
+frontend/src/components/ui/repo-combobox.tsx:21:export function RepoComboBox
+frontend/src/components/ui/resize-handle.tsx:4:export interface ResizeHandleProps
+frontend/src/components/ui/resize-handle.tsx:12:export function ResizeHandle
+frontend/src/components/ui/sheet.tsx:6:export interface SheetProps
+frontend/src/components/ui/sheet.tsx:12:export function Sheet
+frontend/src/components/ui/refresh-button.tsx:5:export function RefreshButton
+frontend/src/components/ui/tag.tsx:11:export interface TagProps
+frontend/src/components/ui/tag.tsx:15:export function Tag
+frontend/src/components/ui/segmented.tsx:9:export function Segmented
+frontend/src/components/ui/segmented.tsx:23:export function SegmentedItem
+frontend/src/components/graph-column.tsx:16:export const GraphColumn
+frontend/src/components/url-bar.tsx:6:export function UrlBar
+frontend/src/components/help-sheet.tsx:44:export interface HelpSheetProps
+frontend/src/components/help-sheet.tsx:49:export function HelpSheet
+frontend/src/components/diff-view.tsx:58:export interface DiffViewProps
+frontend/src/components/diff-view.tsx:80:export interface DiffSearchState
+frontend/src/components/diff-view.tsx:91:export function DiffView
+frontend/src/components/top-bar.tsx:22:export type Mode
+frontend/src/components/top-bar.tsx:23:export type Theme
+frontend/src/components/top-bar.tsx:24:export type View
+frontend/src/components/top-bar.tsx:26:export interface TopBarProps
+frontend/src/components/top-bar.tsx:216:export function TopBar
+frontend/src/components/github-link.tsx:3:export function GitHubLink
+frontend/src/components/graph-special.tsx:5:export type SpecialId
+frontend/src/components/graph-special.tsx:22:export function isSpecial
+frontend/src/components/graph-special.tsx:28:export function specialLabel
+frontend/src/components/graph-special.tsx:35:export function SpecialRows
+frontend/src/components/graph-special.tsx:84:export function SpecialMeta
+frontend/src/components/brand-mark.tsx:1:export function BrandMark
+frontend/src/components/folder-picker.tsx:19:export interface FolderPickerProps
+frontend/src/components/folder-picker.tsx:26:export function FolderPicker
+frontend/src/components/error-screen.tsx:5:export function ErrorScreen
+frontend/src/components/comment-thread.tsx:5:export interface CommentThreadProps
+frontend/src/components/comment-thread.tsx:20:export function CommentThread
+frontend/src/components/file-tree-view.tsx:30:export interface FileTreeViewProps
+frontend/src/components/file-tree-view.tsx:68:export function FileTreeView
+frontend/src/components/diff-view-height.ts:3:export interface ComputeWrapperMinHeightOptions
+frontend/src/components/diff-view-height.ts:19:export function computeWrapperMinHeight
+frontend/src/components/diff-view-height.ts:32:export interface UseStableHeightOptions
+frontend/src/components/diff-view-height.ts:41:export function useStableHeight
+frontend/src/components/live-toast.tsx:3:export function LiveToast

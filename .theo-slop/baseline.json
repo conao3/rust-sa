@@ -1,0 +1,103 @@
+{
+  "base": "fc9a4bebb46b1b847abd8ee5ea7dd859420bf6a0",
+  "environment": {
+    "cpu": "Intel Xeon 2.10GHz, 4 vCPU",
+    "rust": "1.100.1",
+    "node": "26.15.1",
+    "pnpm": "12.9.0",
+    "git": "2.43.0",
+    "uid": 0
+  },
+  "method": "10 sequential repetitions per suite after one unrecorded warm-up, no other load. Rust wall time includes the forced crate rebuild of finding F10. The suites ran from a git archive copy of the base commit so the checkout stayed clean.",
+  "suites": {
+    "rust-desktop": {
+      "command": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
+      "reps": 10,
+      "wall_s": [
+        3.091,
+        3.16,
+        3.183,
+        3.213,
+        3.162,
+        3.099,
+        3.084,
+        3.124,
+        2.946,
+        3.041
+      ],
+      "median_s": 3.112,
+      "min_s": 2.946,
+      "max_s": 3.213,
+      "passed_per_binary": [
+        [
+          27,
+          9,
+          4,
+          0
+        ]
+      ],
+      "tests": 40,
+      "failed_reps": [],
+      "flakes": 0
+    },
+    "rust-headless": {
+      "command": "cargo test --no-default-features --locked --manifest-path src-tauri/Cargo.toml",
+      "reps": 10,
+      "wall_s": [
+        2.058,
+        2.123,
+        2.092,
+        2.154,
+        2.195,
+        2.091,
+        2.075,
+        2.144,
+        2.192,
+        2.141
+      ],
+      "median_s": 2.132,
+      "min_s": 2.058,
+      "max_s": 2.195,
+      "passed_per_binary": [
+        [
+          27,
+          9,
+          4,
+          0
+        ]
+      ],
+      "tests": 40,
+      "failed_reps": [],
+      "flakes": 0
+    },
+    "frontend-vitest": {
+      "command": "pnpm vitest run",
+      "reps": 10,
+      "wall_s": [
+        2.359,
+        2.457,
+        2.55,
+        2.515,
+        2.497,
+        2.525,
+        2.653,
+        2.736,
+        2.504,
+        2.43
+      ],
+      "median_s": 2.51,
+      "min_s": 2.359,
+      "max_s": 2.736,
+      "passed_per_binary": [
+        [
+          29
+        ]
+      ],
+      "tests": 29,
+      "failed_reps": [],
+      "flakes": 0
+    }
+  },
+  "total_tests_unique": 69,
+  "note": "The 40 Rust tests are the same sources under two feature sets."
+}

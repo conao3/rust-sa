@@ -1,0 +1,209 @@
+{
+  "base": "fc9a4bebb46b1b847abd8ee5ea7dd859420bf6a0",
+  "findings_count": 18,
+  "findings": [
+    {
+      "id": "F01",
+      "severity": "high",
+      "kind": "bug",
+      "title": "Reading a file counts as a change, so an open review refreshes itself forever",
+      "file": "src-tauri/src/server.rs",
+      "line": 2251,
+      "evidence_level": "reproduced (server); client loop replayed from compare.$.tsx and sse.ts, not run in a browser",
+      "evidence": "notify 9.0.1 Config::default() watches CORE | ACCESS_OPEN | ACCESS_CLOSE, and the callback accepts every event kind. A plain read of a.txt emitted \"changed\". With one modified file and no edits, files(rev:\"working\") re-triggered an event in 6 of 6 two-second windows. Replaying the client (event, 1.5 s debounce, files query) gave 19 refreshes in 40 s with zero edits; each runs several git processes.",
+      "suggested_fix": "Build the watcher with Config::default().with_event_kinds(EventKindMask::CORE), and add a test that reads a file and expects no event. Do F04 in the same change: some index updates are only noticed today because git happens to open worktree files."
+    },
+    {
+      "id": "F02",
+      "severity": "high",
+      "kind": "bug",
+      "title": "A renamed file is shown as a completely new file in the review pane",
+      "file": "src-tauri/src/server.rs",
+      "line": 1797,
+      "evidence_level": "reproduced",
+      "evidence": "diff_text passes only the new path as a pathspec, so git cannot pair the rename. For a 40-line file renamed with one changed line, files reports renamed +1/-1 (9 visible lines) while /api/diff?path=new.txt returns \"new file mode\", +40. /api/blob for the base revision with the new path is also empty, so the old side has no content.",
+      "suggested_fix": "Return the old path in FileEntry and pass both paths to git diff, and use the old path for the base blob. Splitting one whole diff by file (see 10wh.md) also fixes the patch half."
+    },
+    {
+      "id": "F03",
+      "severity": "high",
+      "kind": "bug",
+      "title": "Edits are missed while an ignored file in a watched directory is busy",
+      "file": "src-tauri/src/server.rs",
+      "line": 2264,
+      "evidence_level": "reproduced",
+      "evidence": "Only the first 64 events of a 2 s window are checked for relevance. With an ignored hot.log appended up to 400 times per second in the repository root, 6 of 6 edits to a tracked file produced no event. After the noise stopped, edits were reported again. The flood guard needs 4000 events, so nothing is logged.",
+      "suggested_fix": "Do not charge ignored paths to the budget (for example, cache the last ignored path), or mark the window dirty when the budget runs out. F01 also cuts the event count per write."
+    },
+    {
+      "id": "F04",
+      "severity": "medium",
+      "kind": "bug",
+      "title": "Changes only in .git never refresh the view",
+      "file": "src-tauri/src/server.rs",
+      "line": 2196,
+      "evidence_level": "reproduced",
+      "evidence": "is_relevant_change drops everything under .git. An empty commit produced 0 events. By the same rule a branch switch or reset that leaves the worktree as is, or staging, has no intended trigger, although STAGING and HEAD reviews depend on it.",
+      "suggested_fix": "Watch .git/HEAD, .git/index and refs explicitly (resolve them with git rev-parse --git-path for worktrees), without treating the index refresh of the backend itself as a change."
+    },
+    {
+      "id": "F05",
+      "severity": "medium",
+      "kind": "bug",
+      "title": "log.showSignature corrupts the diff of a signed commit",
+      "file": "src-tauri/src/server.rs",
+      "line": 1139,
+      "evidence_level": "reproduced with a stub gpg.program",
+      "evidence": "git show runs without --no-show-signature, while git log at line 558 has it. With log.showSignature=true on a signed commit, /api/diff begins with \"gpg: Good signature...\" and files reports additions 0 instead of 1, because the first numstat record is polluted. The comment hash also changes with that setting.",
+      "suggested_fix": "Add --no-show-signature to the show arguments and a test with a stub gpg.program."
+    },
+    {
+      "id": "F06",
+      "severity": "medium",
+      "kind": "security",
+      "title": "The server accepts any Host header",
+      "file": "src-tauri/src/server.rs",
+      "line": 2094,
+      "evidence_level": "Host acceptance reproduced; the DNS rebinding attack is inferred",
+      "evidence": "POST /api/graphql with Host evil.example:7801, a matching Origin and Sec-Fetch-Site: same-origin returned 200 and listed \"/\". A page that rebinds its name to 127.0.0.1 is same-origin to the browser, so reject_cross_site does not apply. GET routes have no guard at all.",
+      "suggested_fix": "Reject requests whose Host is not 127.0.0.1, localhost, or the documented portless names, on all /api routes."
+    },
+    {
+      "id": "F07",
+      "severity": "medium",
+      "kind": "bug",
+      "title": "A repo parameter that points at a subdirectory gives wrong results",
+      "file": "src-tauri/src/server.rs",
+      "line": 1582,
+      "evidence_level": "reproduced",
+      "evidence": "repository_path only checks that the path is absolute. With repo=<root>/d: untracked files are listed relative to d while tracked files stay root-relative, the per-file diff of d/a.txt is empty, and tree returns []. The UI and CLI normalise the path, so this affects typed URLs and API callers.",
+      "suggested_fix": "Resolve to the top level (as resolve_repo does) or reject a path that is not the top level."
+    },
+    {
+      "id": "F08",
+      "severity": "medium",
+      "kind": "bug",
+      "title": "Ignore rules are loaded once per server run",
+      "file": "src-tauri/src/server.rs",
+      "line": 2233,
+      "evidence_level": "reproduced",
+      "evidence": "RepoIgnore::load runs only when the watcher is created. After adding *.tmp to .gitignore, creating q.tmp still emitted \"changed\".",
+      "suggested_fix": "Reload the rules in the emit loop when a .gitignore changes."
+    },
+    {
+      "id": "F09",
+      "severity": "low",
+      "kind": "bug",
+      "title": "Two or more conflicted files share one row count",
+      "file": "src-tauri/src/server.rs",
+      "line": 1245,
+      "evidence_level": "reproduced",
+      "evidence": "VisibleLineCounter only knows \"diff --git\", but staging..working prints \"diff --cc\" for conflicts. With two conflicted files, a.txt got 12 visible lines and b.txt got 0, so the reserved heights are wrong.",
+      "suggested_fix": "Treat \"diff --cc \" and \"diff --combined \" as file headers."
+    },
+    {
+      "id": "F10",
+      "severity": "low",
+      "kind": "build",
+      "title": "The crate is rebuilt by every headless cargo command when src-tauri/dist is missing",
+      "file": "src-tauri/build.rs",
+      "line": 36,
+      "evidence_level": "measured",
+      "evidence": "cargo:rerun-if-changed=dist names a missing path, which cargo always treats as changed. A no-op headless cargo test --no-run took 1.49 to 1.56 s and printed Compiling each time; with dist present it took 0.17 s. dist is ignored by git and absent in CI. The desktop build did not get faster in the same check.",
+      "suggested_fix": "When dist is missing, watch build.rs instead and document that make dist is followed by a build that must notice the new directory."
+    },
+    {
+      "id": "F11",
+      "severity": "low",
+      "kind": "bug",
+      "title": "A failed watcher stays cached",
+      "file": "src-tauri/src/server.rs",
+      "line": 2048,
+      "evidence_level": "by reading",
+      "evidence": "spawn_watcher returns on error, but ensure_watcher still stores the sender, so that repository never gets events until restart.",
+      "suggested_fix": "Return a Result and cache only on success."
+    },
+    {
+      "id": "F12",
+      "severity": "low",
+      "kind": "bug",
+      "title": "A shared search link waits 2.5 s on reviews with more than 20 files",
+      "file": "frontend/src/components/diff-view.tsx",
+      "line": 219,
+      "evidence_level": "by reading",
+      "evidence": "loadAllPatches starts true when the URL has a query, but the mount effect resets it to false and sets a 2500 ms timer.",
+      "suggested_fix": "Keep it true while searchQuery is not empty."
+    },
+    {
+      "id": "F13",
+      "severity": "low",
+      "kind": "resource",
+      "title": "The highlight cache never shrinks",
+      "file": "frontend/src/lib/highlight.ts",
+      "line": 88,
+      "evidence_level": "by reading",
+      "evidence": "Every highlighted file stays in memory, with its whole source as the key. clearBlobCache does not clear it.",
+      "suggested_fix": "Bound the map, or clear it together with the blob cache."
+    },
+    {
+      "id": "F14",
+      "severity": "low",
+      "kind": "resource",
+      "title": "Desktop event subscriptions are never cancelled",
+      "file": "src-tauri/src/main.rs",
+      "line": 69,
+      "evidence_level": "by reading; the desktop app was not run",
+      "evidence": "subscribe_events spawns a task per call and sse.ts has no unsubscribe on the Tauri path, so each repository change in one window can leave a task behind.",
+      "suggested_fix": "Return an id and add an unsubscribe command."
+    },
+    {
+      "id": "F15",
+      "severity": "low",
+      "kind": "dead-code",
+      "title": "initialPatches and initialPatch are never supplied",
+      "file": "frontend/src/components/diff-view.tsx",
+      "line": 64,
+      "evidence_level": "grep",
+      "evidence": "No caller passes the prop, which also leaves the initial and skipNextFetch branches in useDiff (frontend/src/lib/diff-api.ts) unreachable.",
+      "suggested_fix": "Remove both props and the unused branches."
+    },
+    {
+      "id": "F16",
+      "severity": "low",
+      "kind": "dead-code",
+      "title": "spec_to_diff_args and base_diff_extras exist only for tests",
+      "file": "src-tauri/src/server.rs",
+      "line": 1817,
+      "evidence_level": "grep",
+      "evidence": "The public function is called only by a test helper and forwards to a private function that is used nowhere else.",
+      "suggested_fix": "Let the tests read base_diff_plan. This removes a public item of a published crate, so note it in the release."
+    },
+    {
+      "id": "F17",
+      "severity": "low",
+      "kind": "redundant-code",
+      "title": "Small duplicates",
+      "file": "src-tauri/src/server.rs",
+      "line": 2337,
+      "evidence_level": "grep and reading",
+      "evidence": "run_on_port_with_callback only forwards to run_with_port; backend_error_to_string in main.rs repeats backend_error_text; gitStatusKey is identical in compare.$.tsx and graph.tsx.",
+      "suggested_fix": "Merge each pair."
+    },
+    {
+      "id": "F18",
+      "severity": "low",
+      "kind": "redundant-test",
+      "title": "split_count_never_exceeds_unified proves nothing the exact tests do not",
+      "file": "src-tauri/src/server.rs",
+      "line": 2575,
+      "evidence_level": "by reading",
+      "evidence": "It asserts max(a,d) <= a+d on three fixtures. paired_change_group_collapses_in_split_mode, unmatched_add_in_change_group_takes_its_own_row_in_split and pure_addition_split_equals_unified assert exact values for the same branches. Two fixtures also have hunk headers that do not match their bodies.",
+      "suggested_fix": "Delete it, or replace it with one exact deletion-only case."
+    }
+  ],
+  "not_findings": [
+    "Review comments disappear from the list after the diff changes. The README documents that comments are scoped by diff content, so this is not counted as a bug.",
+    "No unnecessary sleep was found. The two short polling sleeps in tests/server.rs belong to the browser opener test: one is inside the stub child process, the other is a bounded wait for its output file.",
+    "No vacuous test and no flake was found in 10 repetitions of each suite."
+  ]
+}
