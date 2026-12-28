@@ -31,7 +31,7 @@
             ];
           };
 
-          nodejs = pkgs.nodejs_latest;
+          nodejs = pkgs.nodejs_26;
           pnpm = pkgs.pnpm.override { nodejs-slim = nodejs; };
 
           rustToolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override (old: {
@@ -101,7 +101,7 @@
               inherit pnpm;
               postPatch = "cd ${finalAttrs.pnpmRoot}";
               fetcherVersion = 4;
-              hash = "sha256-AQod4EkTL2o+Rdi58sx8hN8FAftnzAI+vB6of73oacA=";
+              hash = "sha256-dRj+hb/5P1/4xQXyW+toH+4VgKQiqc0b1nTpbgqjEhQ=";
             };
 
             nativeBuildInputs =
